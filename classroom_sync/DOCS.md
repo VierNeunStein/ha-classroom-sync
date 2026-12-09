@@ -1,9 +1,10 @@
 # Classroom-Sync
 
-Lädt die Materialien aller Google-Classroom-Kurse (Kursaufgaben, Materialien, Ankündigungen)
-an Schultagen automatisch herunter und legt sie an zwei Stellen ab:
+Lädt die Materialien aller Google-Classroom-Kurse (Kursaufgaben, Materialien und Dateien aus dem Stream)
+automatisch herunter und legt sie an zwei Stellen ab:
 
-- **NAS** (oder ein anderer eingebundener Netzwerkspeicher): `<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>`
+- **NAS** (oder ein anderer eingebundener Netzwerkspeicher): `<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>`,
+  Dateien aus dem Stream (Ankündigungen) unter `<Kurs>/Stream/<Datum> <Titel>/<Dateien>`
 - **Google Drive**: Ordner in „Meine Ablage“ mit demselben Inhalt
 
 **Es wird nie etwas gelöscht** – weder auf dem NAS noch im Drive:
@@ -11,8 +12,8 @@ an Schultagen automatisch herunter und legt sie an zwei Stellen ab:
 - Neue Kurse, Beiträge und Dateien werden automatisch geladen.
 - Was in Classroom gelöscht wird (Datei, Beitrag oder ein ganzer Kurs), bleibt liegen.
 - Umbenannte Kurse, Themen, Beiträge und Dateien werden mit umbenannt (verschoben, nicht neu geladen).
-- Ändert eine Lehrkraft eine Datei, wird die neue Fassung geladen; die bisherige bleibt als
-  „Name (alt JJJJ-MM-TT)“ daneben liegen.
+- Ändert eine Lehrkraft eine Datei, wird die neue Fassung geladen; die bisherige kommt in den
+  Unterordner „Ältere Fassungen“ (als „Name (Fassung bis JJJJ-MM-TT)“). So bleiben alle Fassungen erhalten.
 - Eigene Dateien in den Kursordnern werden nie angefasst, auch nicht im Drive-Ordner.
 
 ## Einrichtung
@@ -31,11 +32,17 @@ Zur eingestellten Uhrzeit an Schultagen. War Home Assistant zu dieser Zeit aus (
 wird der Lauf beim nächsten Start nachgeholt. Ist das NAS nach dem Hochfahren noch nicht
 eingebunden, wartet die App bis zu 30 Minuten darauf.
 
+**Schnellprüfung auf Neues** (`auf_neues_pruefen`, Standard 10 Minuten, 0 = aus): Zwischen 6 und
+22 Uhr fragt die App in diesem Abstand bei Classroom nach, ob in einem Kurs etwas Neues gepostet
+oder geändert wurde (nur je ein kurzer Abruf pro Kurs). Wenn ja, synchronisiert sie sofort –
+auch am Wochenende und in den Ferien. Gelöschte Beiträge lösen keinen Lauf aus (es wird ja
+nichts gelöscht); geänderte Dateien ohne neuen Beitrag holt der tägliche Lauf.
+
 ## Status in Home Assistant
 
 Die App setzt die Entität `sensor.classroom_sync`: Zustand `Bereit`, `Läuft`, `OK` oder `Fehler`,
 dazu die Attribute `letzter_lauf`, `naechster_lauf`, `neu`, `aktualisiert`, `umbenannt`,
-`pro_kurs`, `nicht_ladbar` und `drive`. Nach einem Neustart von Home Assistant erscheint sie
+`pro_kurs`, `nicht_ladbar`, `drive` und `ausloeser` (Zeitplan, von Hand oder welcher Kurs Neues hatte). Nach einem Neustart von Home Assistant erscheint sie
 spätestens nach 5 Minuten wieder.
 
 ## Meldungen

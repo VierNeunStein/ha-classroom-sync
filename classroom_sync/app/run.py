@@ -35,6 +35,8 @@ UHRZEIT = OPTIONEN.get("uhrzeit", "14:30")
 NUR_SCHULTAGE = OPTIONEN.get("nur_schultage", True)
 BUNDESLAND = OPTIONEN.get("bundesland", "DE-NW")
 MELDUNG = (OPTIONEN.get("benachrichtigung") or "").strip()
+PRUEFEN_MIN = int(OPTIONEN.get("auf_neues_pruefen", 10) or 0)   # 0 = aus
+PRUEFEN_VON, PRUEFEN_BIS = 6, 22                                 # nur tagsüber prüfen
 API = "https://openholidaysapi.org/{art}?countryIsoCode=DE&subdivisionCode={land}" \
       "&languageIsoCode=DE&validFrom={jahr}-01-01&validTo={jahr}-12-31"
 STATUS_DATEI = Path("/data/status.json")      # bleibt über Neustarts und Updates erhalten
@@ -151,6 +153,7 @@ def sensor_melden(zustand: str | None = None) -> None:
         "pro_kurs": status.get("pro_kurs", {}),
         "nicht_ladbar": status.get("fehler_anzahl", 0),
         "drive": status.get("drive", ""),
+        "ausloeser": status.get("ausloeser", ""),
         "meldung": status.get("meldung", ""),
     }
     try:
@@ -208,6 +211,48 @@ def meldetext(pro_kurs: dict, neue_fehler: list[str]) -> tuple[str, str]:
     return titel, "\n".join(zeilen)
 
 
+def umgebung() -> dict:
+    return dict(os.environ, CLASSROOM_SYNC_KONFIG=str(KONFIG), CLASSROOM_SYNC_OHNE_BROWSER="1",
+                PYTHONIOENCODING="utf-8")
+
+
+def stand_holen() -> dict | None:
+    """Fingerabdruck der Kurse (jüngste Änderung je Kurs) – None, wenn nicht lesbar."""
+    if not (KONFIG / "token.json").exists():
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        datei = Path(tmp, "stand.json")
+        p = subprocess.run([sys.executable, "classroom_sync.py", "--stand", str(datei)],
+                           env=umgebung(), cwd=HIER, capture_output=True, text=True,
+                           encoding="utf-8")
+        return lade(datei, None) if p.returncode == 0 else None
+
+
+def neues_pruefen() -> None:
+    """Alle PRUEFEN_MIN Minuten (tagsüber): Gibt es in Classroom etwas Neues -> sofort syncen."""
+    fehlversuche = 0
+    while True:
+        threading.Event().wait(PRUEFEN_MIN * 60)
+        if sperre.locked() or not PRUEFEN_VON <= dt.datetime.now(TZ).hour < PRUEFEN_BIS:
+            continue
+        neu = stand_holen()
+        if neu is None:
+            fehlversuche += 1
+            if fehlversuche == 3:
+                log("Schnellprüfung: Classroom seit 3 Versuchen nicht erreichbar")
+            continue
+        fehlversuche = 0
+        alt = status.get("stand")
+        if alt is None:
+            status["stand"] = neu
+            speichere(STATUS_DATEI, status)
+            continue
+        geaendert = [v["name"] for k, v in neu.items()
+                     if k not in alt or v.get("zeit", "") > alt[k].get("zeit", "")]
+        if geaendert:
+            sync("neu in Classroom: " + ", ".join(geaendert))
+
+
 def sync(grund: str) -> None:
     if not sperre.acquire(blocking=False):
         log("Sync läuft schon – übersprungen")
@@ -215,6 +260,7 @@ def sync(grund: str) -> None:
     try:
         log(f"Sync startet ({grund})")
         status["letzter_start"] = dt.datetime.now(TZ).isoformat(timespec="seconds")
+        status["ausloeser"] = grund
         speichere(STATUS_DATEI, status)
         sensor_melden("Läuft")
         if not auf_nas_warten():
@@ -224,8 +270,8 @@ def sync(grund: str) -> None:
             fehler(f"Google-Anmeldung fehlt (token.json in {KONFIG}).")
             return
         NAS.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, CLASSROOM_SYNC_KONFIG=str(KONFIG), CLASSROOM_SYNC_OHNE_BROWSER="1",
-                   PYTHONIOENCODING="utf-8")
+        env = umgebung()
+        stand_vorher = stand_holen() if PRUEFEN_MIN else None  # vor dem Laden, damit nichts durchrutscht
         with tempfile.TemporaryDirectory() as tmp:
             erg1, erg2 = Path(tmp, "classroom.json"), Path(tmp, "drive.json")
             p = ausfuehren(["classroom_sync.py", "--ziel", str(NAS), "--ergebnis", str(erg1)], env)
@@ -256,6 +302,8 @@ def sync(grund: str) -> None:
         if p2.returncode != 0:
             fehler("Google Drive: " + ((p2.stderr.strip().splitlines() or ["?"])[-1])[:200])
             return
+        if stand_vorher is not None:
+            status["stand"] = stand_vorher
         if pro_kurs or neue_fehler:
             melden(*meldetext(pro_kurs, neue_fehler))
         sensor_melden("OK")
@@ -301,6 +349,9 @@ def main() -> None:
     log(f"Classroom-Sync gestartet. NAS: {NAS} | Drive: Meine Ablage/{DRIVE_ORDNER} | "
         f"täglich {UHRZEIT}{' an Schultagen' if NUR_SCHULTAGE else ''} ({BUNDESLAND})")
     threading.Thread(target=stdin_lesen, daemon=True).start()
+    if PRUEFEN_MIN:
+        log(f"Schnellprüfung auf Neues alle {PRUEFEN_MIN} min ({PRUEFEN_VON}–{PRUEFEN_BIS} Uhr)")
+        threading.Thread(target=neues_pruefen, daemon=True).start()
     sensor_melden(status.get("zustand") if status.get("zustand") != "Läuft" else "Bereit")
     if OPTIONEN.get("beim_start_synchronisieren"):
         sync("beim Start")

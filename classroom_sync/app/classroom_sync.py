@@ -44,6 +44,8 @@ CONFIG = KONFIG / "config.json"
 OHNE_BROWSER = os.environ.get("CLASSROOM_SYNC_OHNE_BROWSER") == "1"
 MANIFEST_NAME = ".classroom-sync.json"
 KURSE_NAME = ".classroom-kurse.json"
+ALTE_FASSUNGEN = "Ältere Fassungen"
+STREAM = "Stream"          # Ordner für Dateien, die im Stream (als Ankündigung) gepostet wurden
 
 SCOPES = [
     "https://www.googleapis.com/auth/classroom.courses.readonly",
@@ -88,9 +90,13 @@ def umlaute_reparieren(name: str) -> str:
     return name
 
 
+UNSICHTBAR = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+
+
 def sauber(name: str, max_len: int = 120) -> str:
     """Macht aus einem Titel einen gültigen Windows-Datei-/Ordnernamen."""
-    name = unicodedata.normalize("NFC", umlaute_reparieren(name or "")).strip(" \"'„“”")
+    name = UNSICHTBAR.sub("", unicodedata.normalize("NFC", umlaute_reparieren(name or "")))
+    name = name.strip(" \"'„“”")
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", name)
     name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
     if len(name) > max_len:
@@ -158,18 +164,40 @@ def anmelden(neu: bool = False) -> Credentials:
 
 # Titel, die Classroom von Schutz-/Ladeseiten übernimmt statt vom eigentlichen Inhalt
 NICHTSSAGEND = re.compile(
-    r"^(just a moment|attention required|access denied|403 forbidden|404 not found|"
-    r"not found|forbidden|bitte warten|please wait|one moment|loading|redirecting|"
-    r"security check|captcha|cloudflare|untitled|error|fehler|sign in|anmelden|login)\b", re.I)
+    r"^\W*(\d{3}\W*)?(just a moment|attention required|access denied|forbidden|"
+    r"(page |seite )?not found|seite nicht gefunden|bad request|unauthorized|bitte warten|"
+    r"please wait|one moment|loading|redirecting|security check|captcha|cloudflare|"
+    r"untitled|ohne titel|error|fehler|sign in|anmelden|login|app store)\W*$", re.I)
+
+# Bekannte Adressen -> verständlicher Name (für Links ohne brauchbaren Titel)
+BEKANNTE_LINKS = [
+    (r"docs\.google\.com/forms/", "Google-Formular"),
+    (r"docs\.google\.com/document/", "Google-Dokument"),
+    (r"docs\.google\.com/spreadsheets/", "Google-Tabelle"),
+    (r"docs\.google\.com/presentation/", "Google-Präsentation"),
+    (r"drive\.google\.com/drive/folders/", "Google-Drive-Ordner"),
+    (r"drive\.google\.com/", "Google-Drive-Datei"),
+    (r"support\.google\.com/", "Google-Hilfe"),
+    (r"(youtube\.com|youtu\.be)/", "YouTube-Video"),
+]
 
 
 def linkname(url: str) -> str:
-    """Lesbarer Name aus der Adresse, z. B. 'lernapp.de – vwl-klausur'."""
+    """Verständlicher Name aus der Adresse, wenn Classroom keinen brauchbaren Titel hat,
+    z. B. 'Google-Formular', 'Google Meet (App Store)' oder 'Link zu claude.ai'."""
     teile = urlparse(url)
-    host = teile.netloc.lower().removeprefix("www.") or "Link"
-    letzter = unquote(teile.path.rstrip("/").rpartition("/")[2])
-    letzter = re.sub(r"\.(html?|php|aspx?)$", "", letzter)
-    return f"{host} – {letzter[:40]}" if letzter else host
+    host = teile.netloc.lower().removeprefix("www.")
+    if m := re.search(r"apps\.apple\.com/.*/app/([^/]+)/", url):
+        return unquote(m.group(1)).replace("-", " ").title() + " (App Store)"
+    for muster, name in BEKANNTE_LINKS:
+        if re.search(muster, url):
+            return name
+    return f"Link zu {host}" if host else "Link"
+
+
+def guter_titel(titel: str) -> bool:
+    titel = UNSICHTBAR.sub("", titel or "").strip()
+    return bool(titel) and not titel.lower().startswith("http") and not NICHTSSAGEND.match(titel)
 
 
 # ---------------------------------------------------------------- Sync
@@ -245,7 +273,7 @@ class Sync:
         beitraege, vollstaendig = self.beitraege(kurs["id"])
         for b in beitraege:
             if b["art"] == "Ankündigung":
-                rel = Path("Ankündigungen") / sauber(f"{b['datum']} {b['titel']}", MAX_TITEL)
+                rel = Path(STREAM) / sauber(f"{b['datum']} {b['titel']}", MAX_TITEL)
             else:
                 rel = Path(sauber(b["thema"])) / sauber(f"{b['datum']} {b['titel']}", MAX_TITEL)
             if not b["anhaenge"] and b["art"] == "Ankündigung":
@@ -395,17 +423,20 @@ class Sync:
         self.merken(schluessel, meta, ziel_rel)
 
     def alte_fassung_behalten(self, pfad: Path) -> None:
-        """Vor dem Überschreiben: bisherige Fassung als '<Name> (alt JJJJ-MM-TT).<endung>'
-        daneben ablegen. Diese Kopie steht nicht im Manifest und wird nie angefasst."""
+        """Vor dem Überschreiben: bisherige Fassung in den Unterordner 'Ältere Fassungen'
+        legen, als '<Name> (Fassung bis JJJJ-MM-TT).<endung>'. Diese Kopie steht nicht im
+        Manifest und wird nie angefasst."""
+        ordner = pfad.parent / ALTE_FASSUNGEN
+        ordner.mkdir(exist_ok=True)
         datum = dt.date.today().isoformat()
-        alt = pfad.with_name(f"{pfad.stem} (alt {datum}){pfad.suffix}")
+        alt = ordner / f"{pfad.stem} (Fassung bis {datum}){pfad.suffix}"
         nr = 2
         while alt.exists():
-            alt = pfad.with_name(f"{pfad.stem} (alt {datum} {nr}){pfad.suffix}")
+            alt = ordner / f"{pfad.stem} (Fassung bis {datum}, {nr}){pfad.suffix}"
             nr += 1
         os.replace(pfad, alt)
         self.zaehler["alte_fassungen"] += 1
-        print(f"     (alte Fassung behalten: {alt.name})")
+        print(f"     (alte Fassung behalten: {ALTE_FASSUNGEN}/{alt.name})")
 
     def merken(self, schluessel: str, meta: dict, rel: Path, geaendert: str | None = None) -> None:
         self.manifest[schluessel] = {"pfad": rel.as_posix(), "id": meta["id"],
@@ -441,10 +472,17 @@ class Sync:
             return
         if not url:
             return
-        if not titel or titel.lower().startswith("http") or NICHTSSAGEND.match(titel):
+        if not guter_titel(titel):
             titel = linkname(url)
-        self.textdatei(f"link:{beitrag_id}:{url}", rel / (sauber(titel, MAX_TITEL) + ".url"),
-                       f"[InternetShortcut]\nURL={url}\n")
+        schluessel = f"link:{beitrag_id}:{url}"
+        # Mehrere Links gleichen Namens im selben Beitrag -> " (2)", " (3)" …
+        belegt = self.belegte_pfade(schluessel)
+        name, nr = sauber(titel, MAX_TITEL), 2
+        ziel = rel / f"{name}.url"
+        while ziel.as_posix() in belegt:
+            ziel = rel / f"{name} ({nr}).url"
+            nr += 1
+        self.textdatei(schluessel, ziel, f"[InternetShortcut]\nURL={url}\n")
 
     def textdatei(self, schluessel: str, rel: Path, inhalt: str) -> None:
         """Erzeugte Textdatei (Beschreibung, Verknüpfung) schreiben und im Manifest führen."""
@@ -490,6 +528,26 @@ class Sync:
 
 # ---------------------------------------------------------------- Start
 
+def stand(classroom, kurse: list[dict]) -> dict:
+    """Schneller Fingerabdruck: je Kurs die jüngste Änderungszeit von Material, Aufgaben und
+    Ankündigungen (je eine Abfrage mit pageSize=1). Ändert er sich, gibt es etwas Neues."""
+    ergebnis = {}
+    for k in kurse:
+        zeiten = []
+        for methode in (classroom.courses().courseWorkMaterials().list,
+                        classroom.courses().courseWork().list,
+                        classroom.courses().announcements().list):
+            try:
+                antwort = methode(courseId=k["id"], pageSize=1, orderBy="updateTime desc").execute()
+            except HttpError:
+                continue
+            for liste in antwort.values():
+                if isinstance(liste, list) and liste:
+                    zeiten.append(liste[0].get("updateTime", ""))
+        ergebnis[k["id"]] = {"name": k["name"], "zeit": max(zeiten, default="")}
+    return ergebnis
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Google-Classroom-Materialien synchronisieren")
     ap.add_argument("--pruefen", action="store_true", help="nur anzeigen, nichts laden")
@@ -501,6 +559,8 @@ def main() -> None:
                     help="Google-Anmeldung im Browser erneuern (token.json neu schreiben)")
     ap.add_argument("--ziel", help="Zielordner (überschreibt config.json)")
     ap.add_argument("--ergebnis", help="Ergebnis zusätzlich als JSON in diese Datei schreiben")
+    ap.add_argument("--stand", help="nur prüfen, ob es Neues gibt: Fingerabdruck als JSON "
+                                    "in diese Datei schreiben, nichts laden")
     args = ap.parse_args()
 
     if args.anmelden:
@@ -522,6 +582,9 @@ def main() -> None:
     if args.kurs:
         kurse = [k for k in kurse if any(f.lower() in k["name"].lower() for f in args.kurs)]
 
+    if args.stand:
+        schreibe_json(Path(args.stand), stand(classroom, kurse))
+        return
     if args.liste:
         for k in kurse:
             print(f"- {k['name']}  ({k.get('courseState')})")

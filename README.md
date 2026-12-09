@@ -15,9 +15,10 @@ werden übernommen, und **gelöscht wird nie etwas** – auch nicht, wenn es in 
 
 ```
 <Ziel>/<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>
-<Ziel>/<Kurs>/Ankündigungen/<Datum> <Titel>/<Dateien>
+<Ziel>/<Kurs>/Stream/<Datum> <Titel>/<Dateien>
 ```
 
+Neue Beiträge werden tagsüber alle 10 Minuten erkannt und sofort geladen. Es wird nie etwas gelöscht.
 Google-Docs/Tabellen/Präsentationen werden als .docx/.xlsx/.pptx exportiert, Links als .url-Verknüpfung.
 Schultage: Montag–Freitag ohne Schulferien und Feiertage des Bundeslands (openholidaysapi.org).
 

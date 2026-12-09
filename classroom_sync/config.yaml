@@ -1,5 +1,5 @@
 name: Classroom-Sync
-version: "1.2.1"
+version: "1.3.0"
 slug: classroom_sync
 description: Lädt Google-Classroom-Materialien an Schultagen aufs NAS und nach Google Drive (löscht nie etwas)
 url: https://github.com/VierNeunStein/ha-classroom-sync
@@ -23,6 +23,7 @@ options:
   bundesland: DE-NW
   benachrichtigung: ""
   beim_start_synchronisieren: false
+  auf_neues_pruefen: 10
 schema:
   nas_ordner: str
   konfig_ordner: str
@@ -32,3 +33,4 @@ schema:
   bundesland: str
   benachrichtigung: str?
   beim_start_synchronisieren: bool
+  auf_neues_pruefen: int(0,120)

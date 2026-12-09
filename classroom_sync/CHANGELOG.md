@@ -1,5 +1,14 @@
 # Änderungen
 
+## 1.3.0
+
+- Schnellprüfung: tagsüber alle 10 Minuten (einstellbar) prüfen, ob in Classroom etwas Neues gepostet wurde, und dann sofort synchronisieren.
+- Dateien aus dem Stream liegen im Ordner „Stream“ (bisher „Ankündigungen“, wird automatisch umbenannt).
+- Ältere Fassungen geänderter Dateien kommen in den Unterordner „Ältere Fassungen“.
+- Verständlichere Namen für Links: „Google-Formular“, „Google Meet (App Store)“, „Link zu claude.ai“ statt Fehlerseiten-Titeln wie „403 - Forbidden“ oder „Page Not Found“.
+- Unsichtbare Steuerzeichen werden aus Datei- und Ordnernamen entfernt.
+- Sensor-Attribut `ausloeser`: warum der letzte Lauf gestartet wurde.
+
 ## 1.2.1
 
 - App beendet sich beim Stoppen/Update sauber statt nach 10 Sekunden hart abgebrochen zu werden.
