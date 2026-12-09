@@ -1,8 +1,8 @@
 """Classroom-Sync: lädt die Materialien aller Google-Classroom-Kurse herunter.
 
 Lädt nur, was lokal fehlt oder sich in Drive geändert hat, und hält die Ordner synchron:
-umbenannte Kurse/Themen/Beiträge/Dateien werden lokal umbenannt, aus Classroom entfernte
-Dateien nach <Ziel>/_Aus Classroom entfernt/ verschoben. Ablage:
+umbenannte Kurse/Themen/Beiträge/Dateien werden lokal umbenannt. Gelöscht wird nie etwas:
+was es in Classroom nicht mehr gibt (Datei, Beitrag oder ganzer Kurs), bleibt liegen. Ablage:
     <Ziel>/<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>
 
 Aufruf (siehe README.md):
@@ -155,16 +155,13 @@ def anmelden(neu: bool = False) -> Credentials:
 
 # ---------------------------------------------------------------- Sync
 
-ENTFERNT = "_Aus Classroom entfernt"
-
-
 class Sync:
     """Hält einen Kursordner synchron zu Classroom.
 
     Jede erzeugte Datei steht im Manifest (.classroom-sync.json) unter einem festen Schlüssel
     (Beitrags-ID + Drive-ID bzw. Beschreibung/Link). Dadurch werden umbenannte Themen, Beiträge
-    und Dateien lokal mit umbenannt, und was aus Classroom verschwindet, wird nach
-    <Ziel>/_Aus Classroom entfernt/<Kurs>/ verschoben (nicht gelöscht).
+    und Dateien lokal mit umbenannt. Was aus Classroom verschwindet, bleibt liegen (Eintrag wird
+    als "verwaist" markiert) – gelöscht wird nie etwas.
     Eigene Dateien im Kursordner (nicht im Manifest) werden nie angefasst."""
 
     def __init__(self, classroom, drive, pruefen: bool):
@@ -172,12 +169,12 @@ class Sync:
         self.drive = drive
         self.pruefen = pruefen
         self.zaehler = {"neu": 0, "aktualisiert": 0, "verschoben": 0, "umbenannt": 0,
-                        "entfernt": 0, "vorhanden": 0, "fehler": 0}
+                        "behalten": 0, "vorhanden": 0, "fehler": 0}
 
     # -- Beiträge eines Kurses einsammeln
     def beitraege(self, kurs_id: str) -> tuple[list[dict], bool]:
         """Liefert (Beiträge, vollständig). vollständig=False, wenn eine Liste nicht lesbar war –
-        dann wird in diesem Lauf nichts als entfernt behandelt."""
+        dann wird in diesem Lauf nichts als verwaist markiert."""
         vollstaendig = True
         try:
             themen = {t["topicId"]: t["name"] for t in alle_seiten(
@@ -213,12 +210,13 @@ class Sync:
         return liste, vollstaendig
 
     # -- einen Kurs synchronisieren
-    def kurs(self, kurs: dict, ordner: Path, papierkorb: Path | None = None) -> None:
+    def kurs(self, kurs: dict, ordner: Path) -> None:
         print(f"\n== {kurs['name']}  ->  {ordner}")
         manifest_pfad = ordner / MANIFEST_NAME
         self.ordner = ordner
         self.manifest = lade_json(manifest_pfad, {})
         self.gesehen: set[str] = set()
+        self.geleert: set[Path] = set()
         if not self.pruefen:
             ordner.mkdir(parents=True, exist_ok=True)
 
@@ -257,14 +255,14 @@ class Sync:
                         grund = f"{e.status_code} {e.reason}"
                     print(f"   ! {rel / sauber(titel)}: {grund}")
 
-        if vollstaendig and papierkorb is not None:
-            self.verschwundene_entfernen(papierkorb)
-        elif not vollstaendig:
-            print("   (Kurs nicht vollständig gelesen – heute wird nichts als entfernt behandelt)")
+        if vollstaendig:
+            self.verwaiste_markieren()
+        else:
+            print("   (Kurs nicht vollständig gelesen – heute wird nichts als verwaist markiert)")
 
         if not self.pruefen:
             schreibe_json(manifest_pfad, self.manifest)
-            self.leere_ordner_entfernen(ordner)
+            self.geleerte_ordner_aufraeumen()
 
     # -- Manifest-Eintrag finden (auch alte Einträge nur mit Drive-ID übernehmen)
     def eintrag_holen(self, schluessel: str, alt_id: str | None = None) -> dict | None:
@@ -287,6 +285,7 @@ class Sync:
         ziel = self.ordner / neu_rel
         ziel.parent.mkdir(parents=True, exist_ok=True)
         os.replace(self.ordner / alt_rel, ziel)
+        self.geleert.add((self.ordner / alt_rel).parent)
 
     # -- Drive-Datei laden, wenn sie fehlt oder geändert wurde
     def drive_datei(self, df: dict, rel: Path, schluessel: str) -> None:
@@ -343,6 +342,7 @@ class Sync:
                 if not self.pruefen:
                     ziel.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(gefunden, ziel)
+                    self.geleert.add(gefunden.parent)
                     self.merken(schluessel, meta, ziel_rel)
                 return
             aktion = "neu"
@@ -417,33 +417,29 @@ class Sync:
             pfad.write_text(inhalt, encoding="utf-8")
         self.manifest[schluessel] = {"pfad": rel.as_posix(), "art": "text"}
 
-    def verschwundene_entfernen(self, papierkorb: Path) -> None:
-        """Dateien, deren Beitrag/Anhang es in Classroom nicht mehr gibt, in den
-        Ordner '_Aus Classroom entfernt' verschieben (nichts wird endgültig gelöscht)."""
+    def verwaiste_markieren(self) -> None:
+        """Dateien, deren Beitrag/Anhang es in Classroom nicht mehr gibt, bleiben liegen.
+        Der Manifest-Eintrag bleibt (als verwaist markiert), damit der Pfad nicht von einer
+        neuen Datei überschrieben wird."""
         for schluessel in [k for k in self.manifest if k not in self.gesehen]:
-            pfad = self.manifest[schluessel]["pfad"]
-            quelle = self.ordner / pfad
-            if quelle.exists():
-                print(f"   - entfernt: {pfad}  ->  {ENTFERNT}")
-                self.zaehler["entfernt"] += 1
-                if self.pruefen:
-                    continue
-                ziel = papierkorb / pfad
-                ziel.parent.mkdir(parents=True, exist_ok=True)
-                if ziel.exists():
-                    ziel = ziel.with_name(f"{ziel.stem} ({dt.datetime.now():%Y-%m-%d %H%M}){ziel.suffix}")
-                os.replace(quelle, ziel)
+            eintrag = self.manifest[schluessel]
+            if (self.ordner / eintrag["pfad"]).exists():
+                self.zaehler["behalten"] += 1
+                if not eintrag.get("verwaist"):
+                    print(f"   = nicht mehr in Classroom, bleibt erhalten: {eintrag['pfad']}")
             if not self.pruefen:
-                del self.manifest[schluessel]
+                eintrag["verwaist"] = True
 
-    @staticmethod
-    def leere_ordner_entfernen(wurzel: Path) -> None:
-        for p in sorted((p for p in wurzel.rglob("*") if p.is_dir()),
-                        key=lambda p: len(p.parts), reverse=True):
-            try:
-                p.rmdir()  # klappt nur, wenn der Ordner leer ist
-            except OSError:
-                pass
+    def geleerte_ordner_aufraeumen(self) -> None:
+        """Nur Ordner, die durch eine Umbenennung in diesem Lauf leer geworden sind, entfernen
+        (alter Themen-/Beitragsname). Alle anderen Ordner bleiben, auch leere."""
+        for p in sorted(self.geleert, key=lambda p: len(p.parts), reverse=True):
+            while p != self.ordner and self.ordner in p.parents:
+                try:
+                    p.rmdir()  # klappt nur, wenn der Ordner leer ist
+                except OSError:
+                    break
+                p = p.parent
 
 
 # ---------------------------------------------------------------- Start
@@ -500,14 +496,14 @@ def main() -> None:
                 if not args.pruefen:
                     os.replace(ziel / alt, ordner)
             kurs_ordner[k["id"]] = ordner.name
-        s.kurs(k, ordner, papierkorb=ordner.parent / ENTFERNT / ordner.name)
+        s.kurs(k, ordner)
     if not args.pruefen and ziel.exists():
         schreibe_json(ziel / KURSE_NAME, kurs_ordner)
 
     z = s.zaehler
     modus = "Prüfung (nichts geladen)" if args.pruefen else "Fertig"
     print(f"\n{modus}: {z['neu']} neu, {z['aktualisiert']} aktualisiert, "
-          f"{z['verschoben']} verschoben, {z['umbenannt']} umbenannt, {z['entfernt']} entfernt, "
+          f"{z['verschoben']} verschoben, {z['umbenannt']} umbenannt, {z['behalten']} nicht mehr in Classroom (behalten), "
           f"{z['vorhanden']} schon vorhanden, {z['fehler']} Fehler")
 
 

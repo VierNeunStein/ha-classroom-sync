@@ -1,8 +1,8 @@
 # Classroom-Sync – Home-Assistant-App
 
 Lädt die Materialien aller Google-Classroom-Kurse an Schultagen automatisch auf ein NAS
-und spiegelt sie in einen Google-Drive-Ordner – komplett synchron zu Classroom
-(Umbenennungen werden übernommen, Entferntes wird beiseitegelegt statt gelöscht).
+und überträgt sie in einen Google-Drive-Ordner. Neues kommt automatisch dazu, Umbenennungen
+werden übernommen, und **gelöscht wird nie etwas** – auch nicht, wenn es in Classroom verschwindet.
 
 ## Installation
 
@@ -16,7 +16,6 @@ und spiegelt sie in einen Google-Drive-Ordner – komplett synchron zu Classroom
 ```
 <Ziel>/<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>
 <Ziel>/<Kurs>/Ankündigungen/<Datum> <Titel>/<Dateien>
-<Ziel>/_Aus Classroom entfernt/<Kurs>/…
 ```
 
 Google-Docs/Tabellen/Präsentationen werden als .docx/.xlsx/.pptx exportiert, Links als .url-Verknüpfung.

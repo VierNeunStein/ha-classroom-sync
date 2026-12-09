@@ -1,12 +1,11 @@
-"""Spiegelt einen lokalen Ordner (z. B. NAS/Schule) über die Drive-API nach
+"""Überträgt einen lokalen Ordner (z. B. NAS/Schule) über die Drive-API nach
 "Meine Ablage/<Name>" – ohne Google Drive für Desktop.
 
 - Neue Dateien werden hochgeladen, geänderte (Größe/Änderungszeit) ersetzt.
 - Umbenannte oder verschobene Dateien werden in Drive nur umbenannt/verschoben
   (erkannt an Größe + MD5), nicht neu hochgeladen.
-- Was lokal nicht mehr existiert, kommt in den Drive-Papierkorb (30 Tage wiederherstellbar).
-
-Der Drive-Ordner ist ein Spiegel: Dateien, die nur dort liegen, werden entfernt.
+- Gelöscht wird nie etwas: Dateien und Ordner, die nur in Drive liegen, bleiben dort.
+  Nur ein Ordner, der durch eine Umbenennung in Drive leer geworden ist, wird entfernt.
 
 Aufruf:  python drive_mirror.py <lokaler Ordner> [--drive-ordner Schule] [--pruefen]
 """
@@ -55,7 +54,7 @@ class Spiegel:
         self.lokal = lokal
         self.name = drive_ordner
         self.pruefen = pruefen
-        self.z = {"hochgeladen": 0, "ersetzt": 0, "verschoben": 0, "papierkorb": 0, "gleich": 0}
+        self.z = {"hochgeladen": 0, "ersetzt": 0, "verschoben": 0, "behalten": 0, "gleich": 0}
 
     # ---------------------------------------------------------- Bestand lesen
     def lokale_dateien(self) -> tuple[dict[str, Path], set[str]]:
@@ -149,8 +148,7 @@ class Spiegel:
                 "modifiedTime": rfc3339(st.st_mtime)}).execute()
 
     def papierkorb(self, rel: str, fid: str) -> None:
-        print(f"   - Papierkorb: {rel.replace(chr(0) + 'dup:', '(Duplikat) ')}")
-        self.z["papierkorb"] += 1
+        print(f"   - leerer Ordner nach Umbenennung entfernt: {rel}")
         if not self.pruefen:
             try:
                 self.d.files().update(fileId=fid, body={"trashed": True}).execute()
@@ -185,6 +183,7 @@ class Spiegel:
 
         # 2. Umbenannt/verschoben: gleiche Größe + MD5 an anderer Stelle in Drive
         kandidaten: dict[tuple[int, str], list[str]] = {}
+        geleert: set[str] = set()
         for rel, f in nur_drive.items():
             if f.get("md5Checksum") and f.get("size"):
                 kandidaten.setdefault((int(f["size"]), f["md5Checksum"]), []).append(rel)
@@ -198,6 +197,7 @@ class Spiegel:
                 continue
             alt_rel = liste.pop(0)
             f = nur_drive.pop(alt_rel)
+            geleert.add(alt_rel.rpartition("/")[0])
             nur_lokal.remove(rel)
             print(f"   > verschoben: {alt_rel}  ->  {rel}")
             self.z["verschoben"] += 1
@@ -212,19 +212,22 @@ class Spiegel:
         for rel in sorted(nur_lokal):
             self.hochladen(rel, lokal[rel], ordner, ersetzen=None)
 
-        # 4. Was nur noch in Drive liegt -> Papierkorb
-        for rel, f in sorted(nur_drive.items()):
-            self.papierkorb(rel, f["id"])
-        for rel in sorted((r for r in ordner if r and r not in lokal_ordner),
-                          key=lambda r: -r.count("/")):
-            oberhalb_weg = any(rel.startswith(o + "/") for o in ordner
-                               if o and o not in lokal_ordner and o != rel)
-            if not oberhalb_weg and not ordner[rel].startswith("("):
-                self.papierkorb(rel + "/", ordner[rel])
+        # 4. Was nur in Drive liegt, bleibt. Nur Ordner, die erst durch eine Umbenennung in
+        #    diesem Lauf leer geworden sind (alter Themenname), kommen weg.
+        self.z["behalten"] = len(nur_drive)
+        belegt = set(nur_drive) | set(lokal)
+        hat_duplikate = any(k.startswith(chr(0)) for k in remote)
+        for alt in sorted(geleert, key=lambda r: -r.count("/")):
+            while alt and alt not in lokal_ordner and not hat_duplikate:
+                if any(b.startswith(alt + "/") for b in belegt) or ordner.get(alt, "(").startswith("("):
+                    break
+                self.papierkorb(alt + "/", ordner[alt])
+                belegt.discard(alt)
+                alt = alt.rpartition("/")[0]
 
         z = self.z
         print(f"Drive: {z['hochgeladen']} hochgeladen, {z['ersetzt']} ersetzt, {z['verschoben']} "
-              f"verschoben, {z['papierkorb']} in den Papierkorb, {z['gleich']} unverändert")
+              f"verschoben, {z['gleich']} unverändert, {z['behalten']} nur in Drive (behalten)")
         return z
 
 

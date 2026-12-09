@@ -131,7 +131,7 @@ def sync(grund: str) -> None:
                    ((p2.stderr.strip().splitlines() or ["?"])[-1])[:250])
 
         zahlen = {art: int(m.group(1)) if (m := re.search(rf"(\d+) {art}", fertig)) else 0
-                  for art in ("neu", "aktualisiert", "umbenannt", "entfernt")}
+                  for art in ("neu", "aktualisiert", "umbenannt")}
         log(f"Fertig. {fertig} | {drive}")
         if any(zahlen.values()):
             text = ", ".join(f"{n} {art}" for art, n in zahlen.items() if n)

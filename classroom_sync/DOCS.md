@@ -1,14 +1,18 @@
 # Classroom-Sync
 
 Lädt die Materialien aller Google-Classroom-Kurse (Kursaufgaben, Materialien, Ankündigungen)
-an Schultagen automatisch herunter und hält zwei Kopien **komplett synchron** zu Classroom:
+an Schultagen automatisch herunter und legt sie an zwei Stellen ab:
 
 - **NAS** (oder ein anderer eingebundener Netzwerkspeicher): `<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>`
-- **Google Drive**: Ordner in „Meine Ablage“, ein genauer Spiegel des NAS-Ordners
+- **Google Drive**: Ordner in „Meine Ablage“ mit demselben Inhalt
 
-Umbenannte Kurse, Themen, Beiträge und Dateien werden mit umbenannt. Was aus Classroom
-verschwindet, wird nach `_Aus Classroom entfernt/` verschoben (nicht gelöscht). Eigene Dateien
-in den Kursordnern werden nie angefasst. Im Drive-Ordner Gelöschtes liegt 30 Tage im Papierkorb.
+**Es wird nie etwas gelöscht** – weder auf dem NAS noch im Drive:
+
+- Neue Kurse, Beiträge und Dateien werden automatisch geladen.
+- Was in Classroom gelöscht wird (Datei, Beitrag oder ein ganzer Kurs), bleibt liegen.
+- Umbenannte Kurse, Themen, Beiträge und Dateien werden mit umbenannt (verschoben, nicht neu geladen).
+- In Drive geänderte Dateien werden neu geladen (Google Drive behält die alte Version im Versionsverlauf).
+- Eigene Dateien in den Kursordnern werden nie angefasst, auch nicht im Drive-Ordner.
 
 ## Einrichtung
 
