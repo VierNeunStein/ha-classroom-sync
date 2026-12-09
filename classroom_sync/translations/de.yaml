@@ -1,0 +1,25 @@
+configuration:
+  nas_ordner:
+    name: Zielordner (NAS)
+    description: Ordner, in den die Kurse geladen werden. Eingebundener Netzwerkspeicher liegt unter /share/<Name>.
+  konfig_ordner:
+    name: Konfigurationsordner
+    description: Ordner mit credentials.json und token.json (Google-Anmeldung) sowie dem Ferien-Cache.
+  drive_ordner:
+    name: Google-Drive-Ordner
+    description: Ordner in "Meine Ablage", der ein Spiegel des NAS-Ordners wird.
+  uhrzeit:
+    name: Uhrzeit
+    description: Tägliche Startzeit (HH:MM, deutsche Zeit).
+  nur_schultage:
+    name: Nur an Schultagen
+    description: Wochenenden, Schulferien und Feiertage des Bundeslands überspringen.
+  bundesland:
+    name: Bundesland
+    description: ISO-Code für Ferien und Feiertage, z. B. DE-NW für Nordrhein-Westfalen.
+  benachrichtigung:
+    name: Benachrichtigung
+    description: Notify-Aktion für Meldungen bei Neuem oder Fehlern, z. B. notify.mobile_app_mein_handy. Leer = Benachrichtigung in Home Assistant.
+  beim_start_synchronisieren:
+    name: Beim Start synchronisieren
+    description: Direkt nach dem Start der App einmal synchronisieren.

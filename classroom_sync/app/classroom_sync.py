@@ -1,0 +1,515 @@
+"""Classroom-Sync: lädt die Materialien aller Google-Classroom-Kurse herunter.
+
+Lädt nur, was lokal fehlt oder sich in Drive geändert hat, und hält die Ordner synchron:
+umbenannte Kurse/Themen/Beiträge/Dateien werden lokal umbenannt, aus Classroom entfernte
+Dateien nach <Ziel>/_Aus Classroom entfernt/ verschoben. Ablage:
+    <Ziel>/<Kurs>/<Thema>/<Datum> <Titel>/<Dateien>
+
+Aufruf (siehe README.md):
+    python classroom_sync.py            # alle aktiven Kurse synchronisieren
+    python classroom_sync.py --pruefen  # nur anzeigen, was fehlt
+    python classroom_sync.py --kurs LF6 # nur Kurse, deren Name "LF6" enthält
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import os
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaIoBaseDownload
+
+# Google darf die Berechtigungen anders benennen/zurückgeben, ohne dass die Anmeldung abbricht
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+HIER = Path(__file__).resolve().parent
+# Ordner mit credentials.json/token.json/config.json; in der HA-App per Umgebungsvariable gesetzt
+KONFIG = Path(os.environ.get("CLASSROOM_SYNC_KONFIG", HIER))
+CREDENTIALS = KONFIG / "credentials.json"
+TOKEN = KONFIG / "token.json"
+CONFIG = KONFIG / "config.json"
+OHNE_BROWSER = os.environ.get("CLASSROOM_SYNC_OHNE_BROWSER") == "1"
+MANIFEST_NAME = ".classroom-sync.json"
+KURSE_NAME = ".classroom-kurse.json"
+
+SCOPES = [
+    "https://www.googleapis.com/auth/classroom.courses.readonly",
+    "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
+    # entspricht "coursework.me.readonly"; Google meldet diesen Namen zurück
+    "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
+    "https://www.googleapis.com/auth/classroom.announcements.readonly",
+    "https://www.googleapis.com/auth/classroom.topics.readonly",
+    # Lesen der Classroom-Anhänge + Schreiben des Spiegels nach "Meine Ablage/Schule"
+    "https://www.googleapis.com/auth/drive",
+]
+
+# Google-eigene Formate können nicht direkt geladen, nur exportiert werden.
+EXPORT = {
+    "application/vnd.google-apps.document": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+    "application/vnd.google-apps.spreadsheet": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+    "application/vnd.google-apps.presentation": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"),
+    "application/vnd.google-apps.drawing": ("application/pdf", ".pdf"),
+}
+
+MAX_TITEL = 60
+
+
+# ---------------------------------------------------------------- Hilfen
+
+def umlaute_reparieren(name: str) -> str:
+    """Repariert doppelt kodierte Umlaute wie 'BeschÃ¤ftigung' -> 'Beschäftigung'."""
+    for _ in range(3):
+        if "Ã" not in name and "Â" not in name:
+            break
+        for kodierung in ("latin-1", "cp1252"):
+            try:
+                name = name.encode(kodierung).decode("utf-8")
+                break
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+        else:
+            break
+    return name
+
+
+def sauber(name: str, max_len: int = 120) -> str:
+    """Macht aus einem Titel einen gültigen Windows-Datei-/Ordnernamen."""
+    name = unicodedata.normalize("NFC", umlaute_reparieren(name or "")).strip(" \"'„“”")
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", name)
+    name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
+    if len(name) > max_len:
+        stamm, punkt, endung = name.rpartition(".")
+        if punkt and len(endung) <= 5:
+            name = stamm[: max_len - len(endung) - 1].rstrip(". ") + "." + endung
+        else:
+            name = name[:max_len].rstrip(". ")
+    return name or "Ohne Titel"
+
+
+def alle_seiten(methode, schluessel: str, **kw) -> list:
+    """Holt alle Seiten eines list()-Aufrufs der Google-API."""
+    ergebnis, token = [], None
+    while True:
+        antwort = methode(pageToken=token, **kw).execute()
+        ergebnis += antwort.get(schluessel, [])
+        token = antwort.get("nextPageToken")
+        if not token:
+            return ergebnis
+
+
+def lade_json(pfad: Path, standard):
+    try:
+        return json.loads(pfad.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return standard
+
+
+def schreibe_json(pfad: Path, daten) -> None:
+    tmp = pfad.with_suffix(pfad.suffix + ".tmp")
+    tmp.write_text(json.dumps(daten, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, pfad)
+
+
+# ---------------------------------------------------------------- Anmeldung
+
+def anmelden(neu: bool = False) -> Credentials:
+    creds = None
+    if TOKEN.exists() and not neu:
+        gespeichert = json.loads(TOKEN.read_text(encoding="utf-8"))
+        if set(SCOPES) <= set(gespeichert.get("scopes") or SCOPES):
+            creds = Credentials.from_authorized_user_info(gespeichert, SCOPES)
+        # sonst fehlen Berechtigungen (z. B. Drive-Schreibrecht neu) -> neu anmelden
+    if creds and creds.valid:
+        return creds
+    if creds and creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+        except RefreshError:
+            creds = None  # Token widerrufen/abgelaufen -> neu anmelden
+    if not creds or not creds.valid:
+        if OHNE_BROWSER:
+            sys.exit("Google-Anmeldung ungültig oder Berechtigung fehlt. Am Laptop einmal "
+                     "'classroom_sync.py --anmelden' ausführen und token.json neu ablegen.")
+        if not CREDENTIALS.exists():
+            sys.exit(f"credentials.json fehlt in {KONFIG}. Siehe README.md, Schritt 1.")
+        flow = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS), SCOPES)
+        creds = flow.run_local_server(port=0, prompt="consent")
+    TOKEN.write_text(creds.to_json(), encoding="utf-8")
+    return creds
+
+
+# ---------------------------------------------------------------- Sync
+
+ENTFERNT = "_Aus Classroom entfernt"
+
+
+class Sync:
+    """Hält einen Kursordner synchron zu Classroom.
+
+    Jede erzeugte Datei steht im Manifest (.classroom-sync.json) unter einem festen Schlüssel
+    (Beitrags-ID + Drive-ID bzw. Beschreibung/Link). Dadurch werden umbenannte Themen, Beiträge
+    und Dateien lokal mit umbenannt, und was aus Classroom verschwindet, wird nach
+    <Ziel>/_Aus Classroom entfernt/<Kurs>/ verschoben (nicht gelöscht).
+    Eigene Dateien im Kursordner (nicht im Manifest) werden nie angefasst."""
+
+    def __init__(self, classroom, drive, pruefen: bool):
+        self.cr = classroom
+        self.drive = drive
+        self.pruefen = pruefen
+        self.zaehler = {"neu": 0, "aktualisiert": 0, "verschoben": 0, "umbenannt": 0,
+                        "entfernt": 0, "vorhanden": 0, "fehler": 0}
+
+    # -- Beiträge eines Kurses einsammeln
+    def beitraege(self, kurs_id: str) -> tuple[list[dict], bool]:
+        """Liefert (Beiträge, vollständig). vollständig=False, wenn eine Liste nicht lesbar war –
+        dann wird in diesem Lauf nichts als entfernt behandelt."""
+        vollstaendig = True
+        try:
+            themen = {t["topicId"]: t["name"] for t in alle_seiten(
+                self.cr.courses().topics().list, "topic", courseId=kurs_id)}
+        except HttpError as e:
+            print(f"   ! Themen nicht lesbar ({e.status_code})")
+            themen, vollstaendig = {}, False
+        liste = []
+
+        def aufnehmen(eintraege, art):
+            for e in eintraege:
+                titel = e.get("title") or (e.get("text") or "").split("\n")[0]
+                liste.append({
+                    "id": e.get("id") or f"{art}:{e.get('creationTime')}",
+                    "art": art,
+                    "titel": titel,
+                    "datum": (e.get("creationTime") or "")[:10],
+                    "thema": themen.get(e.get("topicId"), "Kein Thema"),
+                    "text": e.get("description") or e.get("text") or "",
+                    "anhaenge": e.get("materials", []),
+                })
+
+        for methode, schluessel, art in (
+            (self.cr.courses().courseWorkMaterials().list, "courseWorkMaterial", "Material"),
+            (self.cr.courses().courseWork().list, "courseWork", "Aufgabe"),
+            (self.cr.courses().announcements().list, "announcements", "Ankündigung"),
+        ):
+            try:
+                aufnehmen(alle_seiten(methode, schluessel, courseId=kurs_id), art)
+            except HttpError as e:
+                print(f"   ! {art}en nicht lesbar ({e.status_code})")
+                vollstaendig = False
+        return liste, vollstaendig
+
+    # -- einen Kurs synchronisieren
+    def kurs(self, kurs: dict, ordner: Path, papierkorb: Path | None = None) -> None:
+        print(f"\n== {kurs['name']}  ->  {ordner}")
+        manifest_pfad = ordner / MANIFEST_NAME
+        self.ordner = ordner
+        self.manifest = lade_json(manifest_pfad, {})
+        self.gesehen: set[str] = set()
+        if not self.pruefen:
+            ordner.mkdir(parents=True, exist_ok=True)
+
+        beitraege, vollstaendig = self.beitraege(kurs["id"])
+        for b in beitraege:
+            if b["art"] == "Ankündigung":
+                rel = Path("Ankündigungen") / sauber(f"{b['datum']} {b['titel']}", MAX_TITEL)
+            else:
+                rel = Path(sauber(b["thema"])) / sauber(f"{b['datum']} {b['titel']}", MAX_TITEL)
+            if not b["anhaenge"] and b["art"] == "Ankündigung":
+                continue  # reine Text-Ankündigungen ohne Anhang überspringen
+
+            if b["text"].strip():
+                self.textdatei(f"text:{b['id']}", rel / "_Beschreibung.txt",
+                               b["text"].strip() + "\n")
+
+            for a in b["anhaenge"]:
+                df = (a.get("driveFile") or {}).get("driveFile") or {}
+                schluessel = f"{b['id']}:{df.get('id')}" if df else None
+                try:
+                    if df:
+                        self.drive_datei(df, rel, schluessel)
+                    else:
+                        self.verknuepfung(a, rel, b["id"])
+                except HttpError as e:
+                    self.zaehler["fehler"] += 1
+                    if schluessel:  # bisherige Kopie behalten, nicht als entfernt werten
+                        self.gesehen.add(schluessel)
+                        self.gesehen.add(df.get("id"))
+                    titel = df.get("title") or "Anhang"
+                    if e.status_code == 404:
+                        grund = "nicht mehr verfügbar (gelöscht oder kein Zugriff)"
+                    elif e.status_code == 403:
+                        grund = "Herunterladen gesperrt"
+                    else:
+                        grund = f"{e.status_code} {e.reason}"
+                    print(f"   ! {rel / sauber(titel)}: {grund}")
+
+        if vollstaendig and papierkorb is not None:
+            self.verschwundene_entfernen(papierkorb)
+        elif not vollstaendig:
+            print("   (Kurs nicht vollständig gelesen – heute wird nichts als entfernt behandelt)")
+
+        if not self.pruefen:
+            schreibe_json(manifest_pfad, self.manifest)
+            self.leere_ordner_entfernen(ordner)
+
+    # -- Manifest-Eintrag finden (auch alte Einträge nur mit Drive-ID übernehmen)
+    def eintrag_holen(self, schluessel: str, alt_id: str | None = None) -> dict | None:
+        if schluessel in self.manifest:
+            return self.manifest[schluessel]
+        if alt_id and alt_id in self.manifest and "art" not in self.manifest[alt_id]:
+            self.manifest[schluessel] = self.manifest.pop(alt_id)
+            return self.manifest[schluessel]
+        return None
+
+    def belegte_pfade(self, ausser: str) -> set[str]:
+        return {v["pfad"] for k, v in self.manifest.items() if k != ausser}
+
+    def umbenennen(self, alt_rel: str, neu_rel: Path) -> None:
+        """Verschiebt eine bekannte Datei an ihren neuen Platz (Thema/Beitrag/Datei umbenannt)."""
+        print(f"   » umbenannt: {alt_rel}  ->  {neu_rel.as_posix()}")
+        self.zaehler["umbenannt"] += 1
+        if self.pruefen:
+            return
+        ziel = self.ordner / neu_rel
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.ordner / alt_rel, ziel)
+
+    # -- Drive-Datei laden, wenn sie fehlt oder geändert wurde
+    def drive_datei(self, df: dict, rel: Path, schluessel: str) -> None:
+        kursordner, manifest = self.ordner, self.manifest
+        self.gesehen.add(schluessel)
+        meta = self.drive.files().get(
+            fileId=df["id"], supportsAllDrives=True,
+            fields="id,name,mimeType,modifiedTime,size").execute()
+        mime = meta["mimeType"]
+        name = meta.get("name") or df.get("title") or meta["id"]
+        if mime in EXPORT:
+            export_mime, endung = EXPORT[mime]
+            if not name.lower().endswith(endung):
+                name += endung
+        elif mime.startswith("application/vnd.google-apps."):
+            # Formulare, Sites usw. lassen sich nicht laden -> Verknüpfung
+            url = df.get("alternateLink") or f"https://drive.google.com/open?id={meta['id']}"
+            self.gesehen.discard(schluessel)
+            self.verknuepfung({"link": {"url": url, "title": name}}, rel, schluessel)
+            return
+        else:
+            export_mime = None
+
+        eintrag = self.eintrag_holen(schluessel, meta["id"])
+        ziel_rel = rel / sauber(name)
+        # Gleicher Dateiname, aber andere Drive-Datei im selben Ordner -> " (2)" anhängen
+        belegt = self.belegte_pfade(schluessel)
+        nr = 2
+        while ziel_rel.as_posix() in belegt:
+            p = Path(sauber(name))
+            ziel_rel = rel / f"{p.stem} ({nr}){p.suffix}"
+            nr += 1
+        ziel = kursordner / ziel_rel
+        groesse = int(meta["size"]) if meta.get("size") else None
+
+        if eintrag and (kursordner / eintrag["pfad"]).exists():
+            if eintrag["pfad"] != ziel_rel.as_posix():
+                self.umbenennen(eintrag["pfad"], ziel_rel)
+                if not self.pruefen:
+                    self.merken(schluessel, meta, ziel_rel, eintrag.get("geaendert"))
+            if eintrag.get("geaendert") == meta["modifiedTime"]:
+                self.zaehler["vorhanden"] += 1
+                return
+            aktion = "aktualisiert"
+        elif ziel.exists() and (groesse is None or ziel.stat().st_size == groesse):
+            self.zaehler["vorhanden"] += 1
+            self.merken(schluessel, meta, ziel_rel)
+            return
+        else:
+            gefunden = self.suche_vorhandene(kursordner, sauber(name), groesse, belegt)
+            if gefunden:
+                print(f"   > verschiebe {gefunden.relative_to(kursordner)}  ->  {ziel_rel}")
+                self.zaehler["verschoben"] += 1
+                if not self.pruefen:
+                    ziel.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(gefunden, ziel)
+                    self.merken(schluessel, meta, ziel_rel)
+                return
+            aktion = "neu"
+
+        print(f"   {'+' if aktion == 'neu' else '~'} {aktion}: {ziel_rel}")
+        self.zaehler[aktion] += 1
+        if self.pruefen:
+            return
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        if export_mime:
+            anfrage = self.drive.files().export_media(fileId=meta["id"], mimeType=export_mime)
+        else:
+            anfrage = self.drive.files().get_media(fileId=meta["id"], supportsAllDrives=True)
+        tmp = ziel.with_name(ziel.name + ".teil")
+        with io.FileIO(tmp, "wb") as f:
+            lader = MediaIoBaseDownload(f, anfrage, chunksize=8 * 1024 * 1024)
+            fertig = False
+            while not fertig:
+                _, fertig = lader.next_chunk()
+        os.replace(tmp, ziel)
+        self.merken(schluessel, meta, ziel_rel)
+
+    def merken(self, schluessel: str, meta: dict, rel: Path, geaendert: str | None = None) -> None:
+        self.manifest[schluessel] = {"pfad": rel.as_posix(), "id": meta["id"],
+                                     "geaendert": geaendert or meta["modifiedTime"],
+                                     "name": meta.get("name")}
+
+    @staticmethod
+    def suche_vorhandene(kursordner: Path, name: str, groesse: int | None,
+                         belegt: set[str]) -> Path | None:
+        """Findet eine schon vorhandene Datei gleichen Namens und gleicher Größe im Kursordner
+        (z. B. von Hand geladen), damit sie verschoben statt neu geladen wird.
+        Dateien, die schon zu einem anderen Anhang gehören (belegt), werden nicht angefasst."""
+        if groesse is None or not kursordner.exists():
+            return None
+        ziel_nfc = unicodedata.normalize("NFC", name)
+        belegt_nfc = {unicodedata.normalize("NFC", b) for b in belegt}
+        for p in kursordner.rglob("*"):
+            if p.is_file() and unicodedata.normalize("NFC", p.name) == ziel_nfc \
+                    and p.stat().st_size == groesse \
+                    and unicodedata.normalize("NFC", p.relative_to(kursordner).as_posix()) \
+                    not in belegt_nfc:
+                return p
+        return None
+
+    def verknuepfung(self, a: dict, rel: Path, beitrag_id: str) -> None:
+        for art, url_feld in (("link", "url"), ("youtubeVideo", "alternateLink"),
+                              ("form", "formUrl")):
+            if art in a:
+                url = a[art].get(url_feld, "")
+                titel = a[art].get("title") or url
+                break
+        else:
+            return
+        if not url:
+            return
+        self.textdatei(f"link:{beitrag_id}:{url}", rel / (sauber(titel, MAX_TITEL) + ".url"),
+                       f"[InternetShortcut]\nURL={url}\n")
+
+    def textdatei(self, schluessel: str, rel: Path, inhalt: str) -> None:
+        """Erzeugte Textdatei (Beschreibung, Verknüpfung) schreiben und im Manifest führen."""
+        self.gesehen.add(schluessel)
+        eintrag = self.manifest.get(schluessel)
+        alt = self.ordner / eintrag["pfad"] if eintrag else None
+        if eintrag and eintrag["pfad"] != rel.as_posix() and alt.exists():
+            self.umbenennen(eintrag["pfad"], rel)
+        pfad = self.ordner / rel
+        if self.pruefen:
+            return
+        if not (pfad.exists() and pfad.read_text(encoding="utf-8", errors="replace") == inhalt):
+            pfad.parent.mkdir(parents=True, exist_ok=True)
+            pfad.write_text(inhalt, encoding="utf-8")
+        self.manifest[schluessel] = {"pfad": rel.as_posix(), "art": "text"}
+
+    def verschwundene_entfernen(self, papierkorb: Path) -> None:
+        """Dateien, deren Beitrag/Anhang es in Classroom nicht mehr gibt, in den
+        Ordner '_Aus Classroom entfernt' verschieben (nichts wird endgültig gelöscht)."""
+        for schluessel in [k for k in self.manifest if k not in self.gesehen]:
+            pfad = self.manifest[schluessel]["pfad"]
+            quelle = self.ordner / pfad
+            if quelle.exists():
+                print(f"   - entfernt: {pfad}  ->  {ENTFERNT}")
+                self.zaehler["entfernt"] += 1
+                if self.pruefen:
+                    continue
+                ziel = papierkorb / pfad
+                ziel.parent.mkdir(parents=True, exist_ok=True)
+                if ziel.exists():
+                    ziel = ziel.with_name(f"{ziel.stem} ({dt.datetime.now():%Y-%m-%d %H%M}){ziel.suffix}")
+                os.replace(quelle, ziel)
+            if not self.pruefen:
+                del self.manifest[schluessel]
+
+    @staticmethod
+    def leere_ordner_entfernen(wurzel: Path) -> None:
+        for p in sorted((p for p in wurzel.rglob("*") if p.is_dir()),
+                        key=lambda p: len(p.parts), reverse=True):
+            try:
+                p.rmdir()  # klappt nur, wenn der Ordner leer ist
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- Start
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Google-Classroom-Materialien synchronisieren")
+    ap.add_argument("--pruefen", action="store_true", help="nur anzeigen, nichts laden")
+    ap.add_argument("--kurs", action="append", default=[],
+                    help="nur Kurse, deren Name diesen Text enthält (mehrfach möglich)")
+    ap.add_argument("--archiviert", action="store_true", help="auch archivierte Kurse")
+    ap.add_argument("--liste", action="store_true", help="nur die Kurse auflisten")
+    ap.add_argument("--anmelden", action="store_true",
+                    help="Google-Anmeldung im Browser erneuern (token.json neu schreiben)")
+    ap.add_argument("--ziel", help="Zielordner (überschreibt config.json)")
+    args = ap.parse_args()
+
+    if args.anmelden:
+        anmelden(neu=True)
+        print(f"Anmeldung gespeichert: {TOKEN}")
+        return
+
+    config = lade_json(CONFIG, {})
+    ziel = Path(os.path.expandvars(args.ziel or config.get("ziel", r"%USERPROFILE%\Desktop\Classroom")))
+    zuordnung = config.get("kurse", {})
+
+    creds = anmelden()
+    classroom = build("classroom", "v1", credentials=creds, cache_discovery=False)
+    drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+    zustaende = ["ACTIVE"] + (["ARCHIVED"] if args.archiviert else [])
+    kurse = alle_seiten(classroom.courses().list, "courses",
+                        studentId="me", courseStates=zustaende)
+    if args.kurs:
+        kurse = [k for k in kurse if any(f.lower() in k["name"].lower() for f in args.kurs)]
+
+    if args.liste:
+        for k in kurse:
+            print(f"- {k['name']}  ({k.get('courseState')})")
+        return
+    if not kurse:
+        sys.exit("Keine passenden Kurse gefunden.")
+
+    s = Sync(classroom, drive, args.pruefen)
+    kurs_ordner = lade_json(ziel / KURSE_NAME, {})  # Kurs-ID -> Ordnername (für Umbenennungen)
+    for k in kurse:
+        if k["name"] in zuordnung:
+            ordner = Path(os.path.expandvars(zuordnung[k["name"]]))
+        else:
+            ordner = ziel / sauber(k["name"])
+            alt = kurs_ordner.get(k["id"])
+            if alt and alt != ordner.name and (ziel / alt).exists() and not ordner.exists():
+                print(f"\n» Kurs umbenannt: {alt}  ->  {ordner.name}")
+                s.zaehler["umbenannt"] += 1
+                if not args.pruefen:
+                    os.replace(ziel / alt, ordner)
+            kurs_ordner[k["id"]] = ordner.name
+        s.kurs(k, ordner, papierkorb=ordner.parent / ENTFERNT / ordner.name)
+    if not args.pruefen and ziel.exists():
+        schreibe_json(ziel / KURSE_NAME, kurs_ordner)
+
+    z = s.zaehler
+    modus = "Prüfung (nichts geladen)" if args.pruefen else "Fertig"
+    print(f"\n{modus}: {z['neu']} neu, {z['aktualisiert']} aktualisiert, "
+          f"{z['verschoben']} verschoben, {z['umbenannt']} umbenannt, {z['entfernt']} entfernt, "
+          f"{z['vorhanden']} schon vorhanden, {z['fehler']} Fehler")
+
+
+if __name__ == "__main__":
+    main()
