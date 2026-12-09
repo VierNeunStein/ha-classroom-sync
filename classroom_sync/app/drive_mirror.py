@@ -83,21 +83,34 @@ class Spiegel:
                                      fields="id").execute()["id"]
 
     def drive_bestand(self, wurzel: str) -> tuple[dict[str, dict], dict[str, str]]:
-        """Alle Dateien/Ordner unterhalb der Wurzel: rel_pfad -> Metadaten."""
-        alle, token = [], None
-        while True:
-            antwort = self.d.files().list(
-                q="'me' in owners and trashed = false", spaces="drive", pageSize=1000,
-                fields="nextPageToken, files(id,name,mimeType,parents,size,md5Checksum,modifiedTime)",
-                pageToken=token).execute()
-            alle += antwort["files"]
-            token = antwort.get("nextPageToken")
-            if not token:
-                break
+        """Alle Dateien/Ordner unterhalb der Wurzel: rel_pfad -> Metadaten.
+
+        Liest nur den Ordnerbaum unter der Wurzel, Ebene für Ebene (bis zu 40 Ordner je
+        Anfrage) – nicht das ganze Drive."""
         kinder: dict[str, list[dict]] = {}
-        for f in alle:
-            for p in f.get("parents", []):
-                kinder.setdefault(p, []).append(f)
+        ebene = [wurzel]
+        while ebene:
+            naechste = []
+            for i in range(0, len(ebene), 40):
+                gruppe = ebene[i:i + 40]
+                eltern = " or ".join(f"'{pid}' in parents" for pid in gruppe)
+                token = None
+                while True:
+                    antwort = self.d.files().list(
+                        q=f"({eltern}) and trashed = false", spaces="drive", pageSize=1000,
+                        fields="nextPageToken, files(id,name,mimeType,parents,size,"
+                               "md5Checksum,modifiedTime)",
+                        pageToken=token).execute()
+                    for f in antwort["files"]:
+                        for pid in f.get("parents", []):
+                            if pid in gruppe:
+                                kinder.setdefault(pid, []).append(f)
+                        if f["mimeType"] == ORDNER_MIME:
+                            naechste.append(f["id"])
+                    token = antwort.get("nextPageToken")
+                    if not token:
+                        break
+            ebene = naechste
         dateien, ordner = {}, {"": wurzel}
         stapel = [(wurzel, "")]
         while stapel:
@@ -235,10 +248,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Lokalen Ordner nach Google Drive spiegeln")
     ap.add_argument("lokal")
     ap.add_argument("--drive-ordner", default="Schule")
+    ap.add_argument("--ergebnis", help="Ergebnis zusätzlich als JSON in diese Datei schreiben")
     ap.add_argument("--pruefen", action="store_true", help="nur anzeigen, nichts ändern")
     args = ap.parse_args()
     drive = build("drive", "v3", credentials=cs.anmelden(), cache_discovery=False)
-    Spiegel(drive, Path(args.lokal), args.drive_ordner, args.pruefen).lauf()
+    z = Spiegel(drive, Path(args.lokal), args.drive_ordner, args.pruefen).lauf()
+    if args.ergebnis:
+        cs.schreibe_json(Path(args.ergebnis), z)
 
 
 if __name__ == "__main__":

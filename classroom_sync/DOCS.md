@@ -11,7 +11,8 @@ an Schultagen automatisch herunter und legt sie an zwei Stellen ab:
 - Neue Kurse, Beiträge und Dateien werden automatisch geladen.
 - Was in Classroom gelöscht wird (Datei, Beitrag oder ein ganzer Kurs), bleibt liegen.
 - Umbenannte Kurse, Themen, Beiträge und Dateien werden mit umbenannt (verschoben, nicht neu geladen).
-- In Drive geänderte Dateien werden neu geladen (Google Drive behält die alte Version im Versionsverlauf).
+- Ändert eine Lehrkraft eine Datei, wird die neue Fassung geladen; die bisherige bleibt als
+  „Name (alt JJJJ-MM-TT)“ daneben liegen.
 - Eigene Dateien in den Kursordnern werden nie angefasst, auch nicht im Drive-Ordner.
 
 ## Einrichtung
@@ -23,6 +24,24 @@ an Schultagen automatisch herunter und legt sie an zwei Stellen ab:
    `credentials.json` und `token.json` in den Konfigurationsordner legen
    (Standard: `/share/NAS/.classroom-sync`, also auf dem NAS im Ordner `.classroom-sync`).
 3. App starten. Im Log steht der nächste Termin.
+
+## Zeitplan
+
+Zur eingestellten Uhrzeit an Schultagen. War Home Assistant zu dieser Zeit aus (Neustart, Update),
+wird der Lauf beim nächsten Start nachgeholt. Ist das NAS nach dem Hochfahren noch nicht
+eingebunden, wartet die App bis zu 30 Minuten darauf.
+
+## Status in Home Assistant
+
+Die App setzt die Entität `sensor.classroom_sync`: Zustand `Bereit`, `Läuft`, `OK` oder `Fehler`,
+dazu die Attribute `letzter_lauf`, `naechster_lauf`, `neu`, `aktualisiert`, `umbenannt`,
+`pro_kurs`, `nicht_ladbar` und `drive`. Nach einem Neustart von Home Assistant erscheint sie
+spätestens nach 5 Minuten wieder.
+
+## Meldungen
+
+Bei neuen oder geänderten Dateien kommt eine Meldung mit den betroffenen Kursen. Anhänge, die
+nicht geladen werden können (meist von der Lehrkraft gelöscht), werden nur beim ersten Mal gemeldet.
 
 ## Sofort synchronisieren
 

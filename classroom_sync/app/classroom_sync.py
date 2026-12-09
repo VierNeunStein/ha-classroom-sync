@@ -22,6 +22,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
@@ -153,6 +154,24 @@ def anmelden(neu: bool = False) -> Credentials:
     return creds
 
 
+# ---------------------------------------------------------------- Linknamen
+
+# Titel, die Classroom von Schutz-/Ladeseiten übernimmt statt vom eigentlichen Inhalt
+NICHTSSAGEND = re.compile(
+    r"^(just a moment|attention required|access denied|403 forbidden|404 not found|"
+    r"not found|forbidden|bitte warten|please wait|one moment|loading|redirecting|"
+    r"security check|captcha|cloudflare|untitled|error|fehler|sign in|anmelden|login)\b", re.I)
+
+
+def linkname(url: str) -> str:
+    """Lesbarer Name aus der Adresse, z. B. 'lernapp.de – vwl-klausur'."""
+    teile = urlparse(url)
+    host = teile.netloc.lower().removeprefix("www.") or "Link"
+    letzter = unquote(teile.path.rstrip("/").rpartition("/")[2])
+    letzter = re.sub(r"\.(html?|php|aspx?)$", "", letzter)
+    return f"{host} – {letzter[:40]}" if letzter else host
+
+
 # ---------------------------------------------------------------- Sync
 
 class Sync:
@@ -169,7 +188,9 @@ class Sync:
         self.drive = drive
         self.pruefen = pruefen
         self.zaehler = {"neu": 0, "aktualisiert": 0, "verschoben": 0, "umbenannt": 0,
-                        "behalten": 0, "vorhanden": 0, "fehler": 0}
+                        "behalten": 0, "vorhanden": 0, "fehler": 0, "alte_fassungen": 0}
+        self.pro_kurs: dict[str, dict[str, int]] = {}  # Kursname -> neu/aktualisiert/umbenannt
+        self.fehler_liste: list[str] = []
 
     # -- Beiträge eines Kurses einsammeln
     def beitraege(self, kurs_id: str) -> tuple[list[dict], bool]:
@@ -212,6 +233,7 @@ class Sync:
     # -- einen Kurs synchronisieren
     def kurs(self, kurs: dict, ordner: Path) -> None:
         print(f"\n== {kurs['name']}  ->  {ordner}")
+        vorher = dict(self.zaehler)
         manifest_pfad = ordner / MANIFEST_NAME
         self.ordner = ordner
         self.manifest = lade_json(manifest_pfad, {})
@@ -254,6 +276,8 @@ class Sync:
                     else:
                         grund = f"{e.status_code} {e.reason}"
                     print(f"   ! {rel / sauber(titel)}: {grund}")
+                    self.fehler_liste.append(
+                        f"{kurs['name']}: {(rel / sauber(titel)).as_posix()} – {grund}")
 
         if vollstaendig:
             self.verwaiste_markieren()
@@ -263,6 +287,9 @@ class Sync:
         if not self.pruefen:
             schreibe_json(manifest_pfad, self.manifest)
             self.geleerte_ordner_aufraeumen()
+        delta = {k: self.zaehler[k] - vorher[k] for k in ("neu", "aktualisiert", "umbenannt")}
+        if any(delta.values()):
+            self.pro_kurs[kurs["name"]] = delta
 
     # -- Manifest-Eintrag finden (auch alte Einträge nur mit Drive-ID übernehmen)
     def eintrag_holen(self, schluessel: str, alt_id: str | None = None) -> dict | None:
@@ -352,6 +379,8 @@ class Sync:
         if self.pruefen:
             return
         ziel.parent.mkdir(parents=True, exist_ok=True)
+        if aktion == "aktualisiert" and ziel.exists():
+            self.alte_fassung_behalten(ziel)
         if export_mime:
             anfrage = self.drive.files().export_media(fileId=meta["id"], mimeType=export_mime)
         else:
@@ -364,6 +393,19 @@ class Sync:
                 _, fertig = lader.next_chunk()
         os.replace(tmp, ziel)
         self.merken(schluessel, meta, ziel_rel)
+
+    def alte_fassung_behalten(self, pfad: Path) -> None:
+        """Vor dem Überschreiben: bisherige Fassung als '<Name> (alt JJJJ-MM-TT).<endung>'
+        daneben ablegen. Diese Kopie steht nicht im Manifest und wird nie angefasst."""
+        datum = dt.date.today().isoformat()
+        alt = pfad.with_name(f"{pfad.stem} (alt {datum}){pfad.suffix}")
+        nr = 2
+        while alt.exists():
+            alt = pfad.with_name(f"{pfad.stem} (alt {datum} {nr}){pfad.suffix}")
+            nr += 1
+        os.replace(pfad, alt)
+        self.zaehler["alte_fassungen"] += 1
+        print(f"     (alte Fassung behalten: {alt.name})")
 
     def merken(self, schluessel: str, meta: dict, rel: Path, geaendert: str | None = None) -> None:
         self.manifest[schluessel] = {"pfad": rel.as_posix(), "id": meta["id"],
@@ -393,12 +435,14 @@ class Sync:
                               ("form", "formUrl")):
             if art in a:
                 url = a[art].get(url_feld, "")
-                titel = a[art].get("title") or url
+                titel = (a[art].get("title") or "").strip()
                 break
         else:
             return
         if not url:
             return
+        if not titel or titel.lower().startswith("http") or NICHTSSAGEND.match(titel):
+            titel = linkname(url)
         self.textdatei(f"link:{beitrag_id}:{url}", rel / (sauber(titel, MAX_TITEL) + ".url"),
                        f"[InternetShortcut]\nURL={url}\n")
 
@@ -413,6 +457,8 @@ class Sync:
         if self.pruefen:
             return
         if not (pfad.exists() and pfad.read_text(encoding="utf-8", errors="replace") == inhalt):
+            if pfad.exists() and eintrag:  # eigene Datei mit geändertem Inhalt -> alte behalten
+                self.alte_fassung_behalten(pfad)
             pfad.parent.mkdir(parents=True, exist_ok=True)
             pfad.write_text(inhalt, encoding="utf-8")
         self.manifest[schluessel] = {"pfad": rel.as_posix(), "art": "text"}
@@ -454,6 +500,7 @@ def main() -> None:
     ap.add_argument("--anmelden", action="store_true",
                     help="Google-Anmeldung im Browser erneuern (token.json neu schreiben)")
     ap.add_argument("--ziel", help="Zielordner (überschreibt config.json)")
+    ap.add_argument("--ergebnis", help="Ergebnis zusätzlich als JSON in diese Datei schreiben")
     args = ap.parse_args()
 
     if args.anmelden:
@@ -505,6 +552,9 @@ def main() -> None:
     print(f"\n{modus}: {z['neu']} neu, {z['aktualisiert']} aktualisiert, "
           f"{z['verschoben']} verschoben, {z['umbenannt']} umbenannt, {z['behalten']} nicht mehr in Classroom (behalten), "
           f"{z['vorhanden']} schon vorhanden, {z['fehler']} Fehler")
+    if args.ergebnis:
+        schreibe_json(Path(args.ergebnis), {"zaehler": z, "pro_kurs": s.pro_kurs,
+                                            "fehler": s.fehler_liste})
 
 
 if __name__ == "__main__":
