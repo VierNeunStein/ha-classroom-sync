@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -294,6 +295,9 @@ def heute_verpasst(jetzt: dt.datetime) -> bool:
 
 
 def main() -> None:
+    # Die App läuft als PID 1: ohne eigenen Handler ignoriert Python SIGTERM, und Docker
+    # beendet sie beim Stoppen/Update erst nach 10 s hart (Exit-Code 137).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log(f"Classroom-Sync gestartet. NAS: {NAS} | Drive: Meine Ablage/{DRIVE_ORDNER} | "
         f"täglich {UHRZEIT}{' an Schultagen' if NUR_SCHULTAGE else ''} ({BUNDESLAND})")
     threading.Thread(target=stdin_lesen, daemon=True).start()

@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.2.1
+
+- App beendet sich beim Stoppen/Update sauber statt nach 10 Sekunden hart abgebrochen zu werden.
+
 ## 1.2.0
 
 - Verpasster Termin (HA oder App war um die Uhrzeit aus) wird beim Start nachgeholt.
