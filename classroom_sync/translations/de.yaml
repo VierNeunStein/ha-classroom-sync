@@ -7,7 +7,7 @@ configuration:
     description: Ordner mit credentials.json und token.json (Google-Anmeldung) sowie dem Ferien-Cache.
   drive_ordner:
     name: Google-Drive-Ordner
-    description: Ordner in "Meine Ablage", der ein Spiegel des NAS-Ordners wird.
+    description: Ordner in "Meine Ablage", in den der NAS-Ordner übertragen wird (es wird nie etwas gelöscht).
   uhrzeit:
     name: Uhrzeit
     description: Tägliche Startzeit (HH:MM, deutsche Zeit).
