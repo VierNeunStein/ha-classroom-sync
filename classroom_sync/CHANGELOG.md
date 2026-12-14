@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.5.0
+
+- Prüfintervall per Regler: Gibt es den Helfer `input_number.classroom_sync_prufintervall` (1–60 min), liest die App das Intervall der Schnellprüfung laufend daraus. Änderungen greifen sofort, ohne Neustart. Neues Sensor-Attribut `pruefintervall`.
+
 ## 1.4.1
 
 - Links behalten ihren Namen: Classroom liefert Link-Titel nicht immer gleich (mal leer, mal anders), dadurch wurden dieselben Links bei jedem Lauf hin und her umbenannt. Jetzt wird ein Ersatzname wie „Link zu …“ nur noch durch einen echten Titel ersetzt, nie umgekehrt.

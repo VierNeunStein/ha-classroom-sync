@@ -38,6 +38,12 @@ oder geändert wurde (nur je ein kurzer Abruf pro Kurs). Wenn ja, synchronisiert
 auch am Wochenende und in den Ferien. Gelöschte Beiträge lösen keinen Lauf aus (es wird ja
 nichts gelöscht); geänderte Dateien ohne neuen Beitrag holt der tägliche Lauf.
 
+**Intervall per Regler:** Legt man in Home Assistant den Helfer *Zahlenwert*
+`input_number.classroom_sync_prufintervall` an (Name „Classroom-Sync Prüfintervall“, 1–60, Einheit min),
+liest die App das Intervall alle 15 Sekunden daraus – ein Regler im Dashboard ändert es also sofort,
+ohne Neustart. Ohne Helfer gilt `auf_neues_pruefen`. Mit `auf_neues_pruefen: 0` ist die Schnellprüfung
+ganz aus. Das aktuelle Intervall steht im Sensor-Attribut `pruefintervall`.
+
 ## Status in Home Assistant
 
 Die App setzt die Entität `sensor.classroom_sync`: Zustand `Bereit`, `Läuft`, `OK` oder `Fehler`,

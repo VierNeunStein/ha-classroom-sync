@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -37,6 +38,9 @@ BUNDESLAND = OPTIONEN.get("bundesland", "DE-NW")
 MELDUNG = (OPTIONEN.get("benachrichtigung") or "").strip()
 PRUEFEN_MIN = int(OPTIONEN.get("auf_neues_pruefen", 10) or 0)   # 0 = aus
 PRUEFEN_VON, PRUEFEN_BIS = 6, 22                                 # nur tagsüber prüfen
+# Intervall live aus HA (Regler im Dashboard); fehlt der Helfer, gilt PRUEFEN_MIN
+INTERVALL_HELFER = "input_number.classroom_sync_prufintervall"
+INTERVALL_GRENZEN = (1, 60)
 API = "https://openholidaysapi.org/{art}?countryIsoCode=DE&subdivisionCode={land}" \
       "&languageIsoCode=DE&validFrom={jahr}-01-01&validTo={jahr}-12-31"
 STATUS_DATEI = Path("/data/status.json")      # bleibt über Neustarts und Updates erhalten
@@ -123,6 +127,28 @@ def ha_api(pfad: str, daten: dict) -> None:
     urllib.request.urlopen(req, timeout=20).read()
 
 
+def ha_zustand(entity_id: str) -> str | None:
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return None
+    req = urllib.request.Request(f"http://supervisor/core/api/states/{entity_id}",
+                                 headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r).get("state")
+    except Exception:  # noqa: BLE001  (404 = Helfer gibt es nicht)
+        return None
+
+
+def pruefintervall() -> int:
+    """Minuten zwischen zwei Schnellprüfungen: Regler in HA, sonst App-Option."""
+    try:
+        wert = round(float(ha_zustand(INTERVALL_HELFER)))
+    except (TypeError, ValueError):
+        return PRUEFEN_MIN
+    return max(INTERVALL_GRENZEN[0], min(INTERVALL_GRENZEN[1], wert))
+
+
 def melden(titel: str, text: str) -> None:
     try:
         if MELDUNG:
@@ -157,6 +183,7 @@ def sensor_melden(zustand: str | None = None) -> None:
         "nicht_ladbar": status.get("fehler_anzahl", 0),
         "drive": status.get("drive", ""),
         "ausloeser": status.get("ausloeser", ""),
+        "pruefintervall": status.get("pruefintervall") if PRUEFEN_MIN else None,
         "letzte_aenderungen": lade(VERLAUF_DATEI, [])[:VERLAUF_SENSOR],
         "meldung": status.get("meldung", ""),
     }
@@ -233,10 +260,20 @@ def stand_holen() -> dict | None:
 
 
 def neues_pruefen() -> None:
-    """Alle PRUEFEN_MIN Minuten (tagsüber): Gibt es in Classroom etwas Neues -> sofort syncen."""
+    """Tagsüber im eingestellten Abstand: Gibt es in Classroom etwas Neues -> sofort syncen.
+    Das Intervall wird alle 15 s aus HA gelesen, eine Änderung am Regler greift also sofort."""
     fehlversuche = 0
+    letzte = time.monotonic()
     while True:
-        threading.Event().wait(PRUEFEN_MIN * 60)
+        threading.Event().wait(15)
+        minuten = pruefintervall()
+        if minuten != status.get("pruefintervall"):
+            log(f"Schnellprüfung: Intervall jetzt {minuten} min")
+            status["pruefintervall"] = minuten
+            sensor_melden()
+        if time.monotonic() - letzte < minuten * 60:
+            continue
+        letzte = time.monotonic()
         if sperre.locked() or not PRUEFEN_VON <= dt.datetime.now(TZ).hour < PRUEFEN_BIS:
             continue
         neu = stand_holen()
@@ -364,7 +401,8 @@ def main() -> None:
         f"täglich {UHRZEIT}{' an Schultagen' if NUR_SCHULTAGE else ''} ({BUNDESLAND})")
     threading.Thread(target=stdin_lesen, daemon=True).start()
     if PRUEFEN_MIN:
-        log(f"Schnellprüfung auf Neues alle {PRUEFEN_MIN} min ({PRUEFEN_VON}–{PRUEFEN_BIS} Uhr)")
+        log(f"Schnellprüfung auf Neues ({PRUEFEN_VON}–{PRUEFEN_BIS} Uhr), Intervall über "
+            f"{INTERVALL_HELFER} (sonst {PRUEFEN_MIN} min)")
         threading.Thread(target=neues_pruefen, daemon=True).start()
     sensor_melden(status.get("zustand") if status.get("zustand") != "Läuft" else "Bereit")
     if OPTIONEN.get("beim_start_synchronisieren"):

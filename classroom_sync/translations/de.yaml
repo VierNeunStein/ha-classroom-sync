@@ -25,4 +25,4 @@ configuration:
     description: Direkt nach dem Start der App einmal synchronisieren.
   auf_neues_pruefen:
     name: Auf Neues prüfen (Minuten)
-    description: Zwischen 6 und 22 Uhr in diesem Abstand prüfen, ob in Classroom etwas Neues gepostet wurde, und dann sofort synchronisieren. 0 = aus.
+    description: Zwischen 6 und 22 Uhr in diesem Abstand prüfen, ob in Classroom etwas Neues gepostet wurde, und dann sofort synchronisieren. Ein Helfer input_number.classroom_sync_prufintervall (z. B. als Regler im Dashboard) hat Vorrang. 0 = ganz aus.
