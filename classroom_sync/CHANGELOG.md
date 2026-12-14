@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.4.1
+
+- Links behalten ihren Namen: Classroom liefert Link-Titel nicht immer gleich (mal leer, mal anders), dadurch wurden dieselben Links bei jedem Lauf hin und her umbenannt. Jetzt wird ein Ersatzname wie „Link zu …“ nur noch durch einen echten Titel ersetzt, nie umgekehrt.
+
 ## 1.4.0
 
 - Verlauf: Jede einzelne Änderung (neu, aktualisiert, umbenannt, verschoben, nicht mehr in Classroom) wird mit Kurs, Pfad und Zeitpunkt festgehalten. Die letzten 40 stehen im Sensor-Attribut `letzte_aenderungen`, z. B. für eine Tabelle im Dashboard.

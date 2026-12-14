@@ -195,6 +195,13 @@ def linkname(url: str) -> str:
     return f"Link zu {host}" if host else "Link"
 
 
+# Von linkname() erzeugte Ersatznamen (auch mit " (2)" bei Dopplungen)
+ERSATZNAME = re.compile(
+    r"^(Link( zu .+)?|.+ \(App Store\)|"
+    + "|".join(re.escape(name) for _, name in BEKANNTE_LINKS)
+    + r")( \(\d+\))?$")
+
+
 def guter_titel(titel: str) -> bool:
     titel = UNSICHTBAR.sub("", titel or "").strip()
     return bool(titel) and not titel.lower().startswith("http") and not NICHTSSAGEND.match(titel)
@@ -484,17 +491,29 @@ class Sync:
             return
         if not url:
             return
-        if not guter_titel(titel):
+        gut = guter_titel(titel)
+        if not gut:
             titel = linkname(url)
         schluessel = f"link:{beitrag_id}:{url}"
+        name = sauber(titel, MAX_TITEL)
+        # Classroom liefert Link-Titel nicht zuverlässig gleich (mal leer, mal neu ermittelt).
+        # Ein vorhandener Link behält daher seinen Namen. Nur ein Ersatzname ("Link zu …",
+        # "Google-Formular" …) wird durch einen echten Titel ersetzt, nie umgekehrt.
+        eintrag = self.manifest.get(schluessel)
+        if eintrag:
+            alter_name = Path(eintrag["pfad"]).stem
+            alt_gut = eintrag.get("titel_gut", not ERSATZNAME.match(alter_name))
+            if alt_gut or not gut:
+                name, gut = alter_name, alt_gut
         # Mehrere Links gleichen Namens im selben Beitrag -> " (2)", " (3)" …
         belegt = self.belegte_pfade(schluessel)
-        name, nr = sauber(titel, MAX_TITEL), 2
-        ziel = rel / f"{name}.url"
+        ziel, nr = rel / f"{name}.url", 2
         while ziel.as_posix() in belegt:
             ziel = rel / f"{name} ({nr}).url"
             nr += 1
         self.textdatei(schluessel, ziel, f"[InternetShortcut]\nURL={url}\n")
+        if schluessel in self.manifest:
+            self.manifest[schluessel]["titel_gut"] = gut
 
     def textdatei(self, schluessel: str, rel: Path, inhalt: str) -> None:
         """Erzeugte Textdatei (Beschreibung, Verknüpfung) schreiben und im Manifest führen."""
