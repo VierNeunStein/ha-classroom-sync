@@ -219,6 +219,14 @@ class Sync:
                         "behalten": 0, "vorhanden": 0, "fehler": 0, "alte_fassungen": 0}
         self.pro_kurs: dict[str, dict[str, int]] = {}  # Kursname -> neu/aktualisiert/umbenannt
         self.fehler_liste: list[str] = []
+        self.aenderungen: list[dict] = []  # jede einzelne Änderung, für Verlauf/Dashboard
+        self.kursname = ""
+
+    def notieren(self, art: str, rel, alt: str | None = None) -> None:
+        eintrag = {"art": art, "kurs": self.kursname, "pfad": Path(rel).as_posix()}
+        if alt:
+            eintrag["alt"] = alt
+        self.aenderungen.append(eintrag)
 
     # -- Beiträge eines Kurses einsammeln
     def beitraege(self, kurs_id: str) -> tuple[list[dict], bool]:
@@ -261,6 +269,7 @@ class Sync:
     # -- einen Kurs synchronisieren
     def kurs(self, kurs: dict, ordner: Path) -> None:
         print(f"\n== {kurs['name']}  ->  {ordner}")
+        self.kursname = kurs["name"]
         vorher = dict(self.zaehler)
         manifest_pfad = ordner / MANIFEST_NAME
         self.ordner = ordner
@@ -335,6 +344,7 @@ class Sync:
         """Verschiebt eine bekannte Datei an ihren neuen Platz (Thema/Beitrag/Datei umbenannt)."""
         print(f"   » umbenannt: {alt_rel}  ->  {neu_rel.as_posix()}")
         self.zaehler["umbenannt"] += 1
+        self.notieren("umbenannt", neu_rel, alt_rel)
         if self.pruefen:
             return
         ziel = self.ordner / neu_rel
@@ -394,6 +404,7 @@ class Sync:
             if gefunden:
                 print(f"   > verschiebe {gefunden.relative_to(kursordner)}  ->  {ziel_rel}")
                 self.zaehler["verschoben"] += 1
+                self.notieren("verschoben", ziel_rel, gefunden.relative_to(kursordner).as_posix())
                 if not self.pruefen:
                     ziel.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(gefunden, ziel)
@@ -404,6 +415,7 @@ class Sync:
 
         print(f"   {'+' if aktion == 'neu' else '~'} {aktion}: {ziel_rel}")
         self.zaehler[aktion] += 1
+        self.notieren(aktion, ziel_rel)
         if self.pruefen:
             return
         ziel.parent.mkdir(parents=True, exist_ok=True)
@@ -492,6 +504,9 @@ class Sync:
         if eintrag and eintrag["pfad"] != rel.as_posix() and alt.exists():
             self.umbenennen(eintrag["pfad"], rel)
         pfad = self.ordner / rel
+        if not eintrag and not pfad.exists() and rel.suffix == ".url":
+            self.zaehler["neu"] += 1          # neuer Link
+            self.notieren("neu", rel)
         if self.pruefen:
             return
         if not (pfad.exists() and pfad.read_text(encoding="utf-8", errors="replace") == inhalt):
@@ -511,6 +526,7 @@ class Sync:
                 self.zaehler["behalten"] += 1
                 if not eintrag.get("verwaist"):
                     print(f"   = nicht mehr in Classroom, bleibt erhalten: {eintrag['pfad']}")
+                    self.notieren("entfernt", eintrag["pfad"])
             if not self.pruefen:
                 eintrag["verwaist"] = True
 
@@ -603,6 +619,8 @@ def main() -> None:
             if alt and alt != ordner.name and (ziel / alt).exists() and not ordner.exists():
                 print(f"\n» Kurs umbenannt: {alt}  ->  {ordner.name}")
                 s.zaehler["umbenannt"] += 1
+                s.aenderungen.append({"art": "umbenannt", "kurs": k["name"],
+                                      "pfad": ordner.name, "alt": alt})
                 if not args.pruefen:
                     os.replace(ziel / alt, ordner)
             kurs_ordner[k["id"]] = ordner.name
@@ -617,6 +635,7 @@ def main() -> None:
           f"{z['vorhanden']} schon vorhanden, {z['fehler']} Fehler")
     if args.ergebnis:
         schreibe_json(Path(args.ergebnis), {"zaehler": z, "pro_kurs": s.pro_kurs,
+                                            "aenderungen": s.aenderungen,
                                             "fehler": s.fehler_liste})
 
 

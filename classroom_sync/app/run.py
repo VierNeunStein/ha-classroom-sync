@@ -41,6 +41,9 @@ API = "https://openholidaysapi.org/{art}?countryIsoCode=DE&subdivisionCode={land
       "&languageIsoCode=DE&validFrom={jahr}-01-01&validTo={jahr}-12-31"
 STATUS_DATEI = Path("/data/status.json")      # bleibt über Neustarts und Updates erhalten
 FEHLER_DATEI = Path("/data/bekannte_fehler.json")
+VERLAUF_DATEI = Path("/data/verlauf.json")    # einzelne Änderungen der letzten Läufe
+VERLAUF_MAX = 300                              # so viele Einträge in der Datei behalten
+VERLAUF_SENSOR = 40                            # so viele davon im Sensor (Dashboard) zeigen
 SENSOR = "sensor.classroom_sync"
 NAS_WARTEN = 30 * 60                           # so lange auf das eingebundene NAS warten (s)
 
@@ -154,6 +157,7 @@ def sensor_melden(zustand: str | None = None) -> None:
         "nicht_ladbar": status.get("fehler_anzahl", 0),
         "drive": status.get("drive", ""),
         "ausloeser": status.get("ausloeser", ""),
+        "letzte_aenderungen": lade(VERLAUF_DATEI, [])[:VERLAUF_SENSOR],
         "meldung": status.get("meldung", ""),
     }
     try:
@@ -253,6 +257,15 @@ def neues_pruefen() -> None:
             sync("neu in Classroom: " + ", ".join(geaendert))
 
 
+def verlauf_ergaenzen(aenderungen: list[dict]) -> None:
+    """Neue Änderungen vorne an den Verlauf hängen (neueste zuerst), mit Zeitpunkt."""
+    if not aenderungen:
+        return
+    zeit = dt.datetime.now(TZ).isoformat(timespec="seconds")
+    neu = [dict(e, zeit=zeit) for e in reversed(aenderungen)]
+    speichere(VERLAUF_DATEI, (neu + lade(VERLAUF_DATEI, []))[:VERLAUF_MAX])
+
+
 def sync(grund: str) -> None:
     if not sperre.acquire(blocking=False):
         log("Sync läuft schon – übersprungen")
@@ -284,6 +297,7 @@ def sync(grund: str) -> None:
             drive = lade(erg2, {})
 
         z, pro_kurs = classroom.get("zaehler", {}), classroom.get("pro_kurs", {})
+        verlauf_ergaenzen(classroom.get("aenderungen", []))
         alle_fehler = classroom.get("fehler", [])
         bekannt = set(lade(FEHLER_DATEI, []))
         neue_fehler = [f for f in alle_fehler if f not in bekannt]

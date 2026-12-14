@@ -1,5 +1,10 @@
 # Änderungen
 
+## 1.4.0
+
+- Verlauf: Jede einzelne Änderung (neu, aktualisiert, umbenannt, verschoben, nicht mehr in Classroom) wird mit Kurs, Pfad und Zeitpunkt festgehalten. Die letzten 40 stehen im Sensor-Attribut `letzte_aenderungen`, z. B. für eine Tabelle im Dashboard.
+- Neue Links werden jetzt auch als „neu“ gezählt.
+
 ## 1.3.0
 
 - Schnellprüfung: tagsüber alle 10 Minuten (einstellbar) prüfen, ob in Classroom etwas Neues gepostet wurde, und dann sofort synchronisieren.

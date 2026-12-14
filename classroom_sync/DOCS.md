@@ -42,7 +42,11 @@ nichts gelöscht); geänderte Dateien ohne neuen Beitrag holt der tägliche Lauf
 
 Die App setzt die Entität `sensor.classroom_sync`: Zustand `Bereit`, `Läuft`, `OK` oder `Fehler`,
 dazu die Attribute `letzter_lauf`, `naechster_lauf`, `neu`, `aktualisiert`, `umbenannt`,
-`pro_kurs`, `nicht_ladbar`, `drive` und `ausloeser` (Zeitplan, von Hand oder welcher Kurs Neues hatte). Nach einem Neustart von Home Assistant erscheint sie
+`pro_kurs`, `nicht_ladbar`, `drive` und `ausloeser` (Zeitplan, von Hand oder welcher Kurs Neues hatte).
+
+`letzte_aenderungen` listet die letzten 40 einzelnen Änderungen, neueste zuerst, jeweils mit
+`zeit`, `art` (`neu`, `aktualisiert`, `umbenannt`, `verschoben`, `entfernt` = nicht mehr in
+Classroom, aber behalten), `kurs`, `pfad` und bei Umbenennungen `alt`. Nach einem Neustart von Home Assistant erscheint sie
 spätestens nach 5 Minuten wieder.
 
 ## Meldungen
