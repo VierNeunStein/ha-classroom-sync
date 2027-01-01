@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -49,10 +50,13 @@ VERLAUF_DATEI = Path("/data/verlauf.json")    # einzelne Änderungen der letzten
 VERLAUF_MAX = 300                              # so viele Einträge in der Datei behalten
 VERLAUF_SENSOR = 40                            # so viele davon im Sensor (Dashboard) zeigen
 SENSOR = "sensor.classroom_sync"
+FERIEN_DATEI = Path("/data/ferien.json")
+HOECHSTDAUER = 6 * 3600                        # ein hängender Lauf blockiert sonst alle weiteren (s)
+HOECHSTDAUER_PRUEFUNG = 5 * 60
 NAS_WARTEN = 30 * 60                           # so lange auf das eingebundene NAS warten (s)
 
 sperre = threading.Lock()
-status: dict = json.loads(STATUS_DATEI.read_text(encoding="utf-8")) if STATUS_DATEI.exists() else {}
+ferien_leer: dict[str, float] = {}             # wann zuletzt keine Ferien gemeldet wurden
 
 
 def log(text: str) -> None:
@@ -67,22 +71,38 @@ def lade(pfad: Path, standard):
 
 
 def speichere(pfad: Path, daten) -> None:
-    pfad.write_text(json.dumps(daten, ensure_ascii=False, indent=1), encoding="utf-8")
+    """In einem Zug austauschen: Ein Abbruch mitten im Schreiben lässt die alte Datei heil."""
+    tmp = pfad.with_name(pfad.name + ".tmp")
+    tmp.write_text(json.dumps(daten, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, pfad)
+
+
+def lade_status() -> dict:
+    """Eine beschädigte Statusdatei darf den Start nicht verhindern."""
+    daten = lade(STATUS_DATEI, {})
+    return daten if isinstance(daten, dict) else {}
+
+
+status: dict = lade_status()
 
 
 # ------------------------------------------------------------------ Schultage
 def freie_tage(jahr: int) -> list[list[str]]:
-    cache_pfad = KONFIG / "ferien.json"
-    cache = lade(cache_pfad, {})
+    cache = lade(FERIEN_DATEI, {})
     schluessel = f"{BUNDESLAND}-{jahr}"
     if schluessel in cache:
         return cache[schluessel]
+    if time.monotonic() - ferien_leer.get(schluessel, float("-inf")) < 6 * 3600:
+        return []
     tage = []
     for art in ("SchoolHolidays", "PublicHolidays"):
         with urllib.request.urlopen(API.format(art=art, land=BUNDESLAND, jahr=jahr), timeout=20) as r:
             tage += [[e["startDate"], e["endDate"]] for e in json.load(r)]
+    if not tage:  # noch nicht veröffentlicht oder Störung: später noch einmal fragen
+        ferien_leer[schluessel] = time.monotonic()
+        return []
     cache[schluessel] = tage
-    speichere(cache_pfad, cache)
+    speichere(FERIEN_DATEI, cache)
     return tage
 
 
@@ -149,14 +169,21 @@ def pruefintervall() -> int:
     return max(INTERVALL_GRENZEN[0], min(INTERVALL_GRENZEN[1], wert))
 
 
+def ohne_markdown(text: str) -> str:
+    """Kurs- und Dateinamen stammen von anderen: In der HA-Meldung sollen daraus keine Links
+    oder Bilder werden."""
+    return re.sub(r"([\\`*_\[\]<>!|~#])", r"\\\1", text)
+
+
 def melden(titel: str, text: str) -> None:
     try:
         if MELDUNG:
-            domain, _, dienst = MELDUNG.partition(".")
+            domain, _, dienst = MELDUNG.rpartition(".")
+            domain = domain or "notify"
             ha_api(f"services/{domain}/{dienst}", {"title": titel, "message": text})
         else:
             ha_api("services/persistent_notification/create",
-                   {"title": titel, "message": text, "notification_id": "classroom_sync"})
+                   {"title": titel, "message": ohne_markdown(text), "notification_id": "classroom_sync"})
     except Exception as e:  # noqa: BLE001
         log(f"Benachrichtigung fehlgeschlagen: {e}")
 
@@ -218,7 +245,7 @@ def auf_nas_warten() -> bool:
 
 def ausfuehren(befehl: list[str], env: dict) -> subprocess.CompletedProcess:
     p = subprocess.run([sys.executable, "-u", *befehl], env=env, cwd=HIER,
-                       capture_output=True, text=True, encoding="utf-8")
+                       capture_output=True, text=True, encoding="utf-8", timeout=HOECHSTDAUER)
     for zeile in (p.stdout + p.stderr).splitlines():
         if zeile.strip():
             print("  " + zeile, flush=True)
@@ -253,45 +280,54 @@ def stand_holen() -> dict | None:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         datei = Path(tmp, "stand.json")
-        p = subprocess.run([sys.executable, "classroom_sync.py", "--stand", str(datei)],
-                           env=umgebung(), cwd=HIER, capture_output=True, text=True,
-                           encoding="utf-8")
+        try:
+            p = subprocess.run([sys.executable, "classroom_sync.py", "--stand", str(datei)],
+                               env=umgebung(), cwd=HIER, capture_output=True, text=True,
+                               encoding="utf-8", timeout=HOECHSTDAUER_PRUEFUNG)
+        except subprocess.TimeoutExpired:
+            return None
         return lade(datei, None) if p.returncode == 0 else None
 
 
 def neues_pruefen() -> None:
     """Tagsüber im eingestellten Abstand: Gibt es in Classroom etwas Neues -> sofort syncen.
     Das Intervall wird alle 15 s aus HA gelesen, eine Änderung am Regler greift also sofort."""
-    fehlversuche = 0
-    letzte = time.monotonic()
+    lage = {"letzte": time.monotonic(), "fehlversuche": 0}
     while True:
         threading.Event().wait(15)
-        minuten = pruefintervall()
-        if minuten != status.get("pruefintervall"):
-            log(f"Schnellprüfung: Intervall jetzt {minuten} min")
-            status["pruefintervall"] = minuten
-            sensor_melden()
-        if time.monotonic() - letzte < minuten * 60:
-            continue
-        letzte = time.monotonic()
-        if sperre.locked() or not PRUEFEN_VON <= dt.datetime.now(TZ).hour < PRUEFEN_BIS:
-            continue
-        neu = stand_holen()
-        if neu is None:
-            fehlversuche += 1
-            if fehlversuche == 3:
-                log("Schnellprüfung: Classroom seit 3 Versuchen nicht erreichbar")
-            continue
-        fehlversuche = 0
-        alt = status.get("stand")
-        if alt is None:
-            status["stand"] = neu
-            speichere(STATUS_DATEI, status)
-            continue
-        geaendert = [v["name"] for k, v in neu.items()
-                     if k not in alt or v.get("zeit", "") > alt[k].get("zeit", "")]
-        if geaendert:
-            sync("neu in Classroom: " + ", ".join(geaendert))
+        try:
+            einmal_pruefen(lage)
+        except Exception as e:  # noqa: BLE001 – sonst endete die Schnellprüfung unbemerkt
+            log(f"Schnellprüfung: {e}")
+
+
+def einmal_pruefen(lage: dict) -> None:
+    minuten = pruefintervall()
+    if minuten != status.get("pruefintervall"):
+        log(f"Schnellprüfung: Intervall jetzt {minuten} min")
+        status["pruefintervall"] = minuten
+        sensor_melden()
+    if time.monotonic() - lage["letzte"] < minuten * 60:
+        return
+    lage["letzte"] = time.monotonic()
+    if sperre.locked() or not PRUEFEN_VON <= dt.datetime.now(TZ).hour < PRUEFEN_BIS:
+        return
+    neu = stand_holen()
+    if neu is None:
+        lage["fehlversuche"] += 1
+        if lage["fehlversuche"] == 3:
+            log("Schnellprüfung: Classroom seit 3 Versuchen nicht erreichbar")
+        return
+    lage["fehlversuche"] = 0
+    alt = status.get("stand")
+    if alt is None:
+        status["stand"] = neu
+        speichere(STATUS_DATEI, status)
+        return
+    geaendert = [v["name"] for k, v in neu.items()
+                 if k not in alt or v.get("zeit", "") > alt[k].get("zeit", "")]
+    if geaendert:
+        sync("neu in Classroom: " + ", ".join(geaendert))
 
 
 def verlauf_ergaenzen(aenderungen: list[dict]) -> None:
@@ -361,8 +397,12 @@ def sync(grund: str) -> None:
     except Exception as e:  # noqa: BLE001
         fehler(f"Sync abgebrochen: {e}"[:250])
     finally:
-        speichere(STATUS_DATEI, status)
-        sperre.release()
+        try:
+            speichere(STATUS_DATEI, status)
+        except OSError as e:  # z. B. Speicher voll
+            log(f"Status nicht gespeichert: {e}")
+        finally:
+            sperre.release()
 
 
 def fehler(text: str) -> None:

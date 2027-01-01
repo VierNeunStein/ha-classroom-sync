@@ -1,5 +1,18 @@
 # Änderungen
 
+## Unveröffentlicht
+
+- Eigene Dateien werden nicht mehr überschrieben: Liegt am Ziel schon eine Datei, die nicht von Classroom-Sync stammt, bekommt die aus Classroom den Zusatz „ (2)“. Bisher konnte sie beim Laden oder Umbenennen ersetzt werden.
+- Zwei Beiträge mit gleichem Titel und Datum überschreiben sich nicht mehr gegenseitig die Beschreibung.
+- Scheitert das Laden einer neuen Fassung, bleibt die bisherige an ihrem Platz. Was bis zu einem Abbruch geladen wurde, ist vermerkt.
+- Sicherheit: Links werden nur noch gespeichert, wenn sie ins Internet führen (http, https, mailto). Andere, z. B. auf fremde Netzwerkfreigaben, werden gemeldet. Zeilenumbrüche in Adressen können keine weiteren Angaben in die Verknüpfung einschleusen.
+- Sicherheit: `token.json` und `credentials.json` werden nie nach Drive hochgeladen, auch wenn der Konfigurationsordner im NAS-Ordner liegt.
+- Sicherheit: Kurs- und Dateinamen werden in der Home-Assistant-Meldung nicht mehr als Links oder Bilder dargestellt.
+- Google Drive: Google-Dokumente werden nicht durch eine gleichnamige Datei ersetzt, und leere eigene Unterordner verschwinden nicht mit einem umbenannten Ordner.
+- Ein hängender Lauf wird nach 6 Stunden abgebrochen, statt alle weiteren zu blockieren. Kurze Störungen bei Google werden wiederholt.
+- Eine beschädigte Statusdatei verhindert den Start nicht mehr. Fehlen die Feriendaten noch, wird später erneut gefragt.
+- `bundesland` muss die Form `DE-NW` haben.
+
 ## 1.5.0
 
 - Prüfintervall per Regler: Gibt es den Helfer `input_number.classroom_sync_prufintervall` (1–60 min), liest die App das Intervall der Schnellprüfung laufend daraus. Änderungen greifen sofort, ohne Neustart. Neues Sensor-Attribut `pruefintervall`.

@@ -30,7 +30,7 @@ schema:
   drive_ordner: str
   uhrzeit: match(^([01]\d|2[0-3]):[0-5]\d$)
   nur_schultage: bool
-  bundesland: str
+  bundesland: match(^DE-[A-Z]{2}$)
   benachrichtigung: str?
   beim_start_synchronisieren: bool
   auf_neues_pruefen: int(0,120)

@@ -25,6 +25,7 @@ from googleapiclient.http import MediaFileUpload
 import classroom_sync as cs
 
 ORDNER_MIME = "application/vnd.google-apps.folder"
+ZUGANGSDATEN = {"credentials.json", "token.json", "config.json"}  # nie nach Drive laden
 AUSLASSEN = {cs.MANIFEST_NAME, cs.KURSE_NAME, "desktop.ini", "Thumbs.db", ".DS_Store"}
 
 
@@ -64,7 +65,10 @@ class Spiegel:
             rel_dir = PurePosixPath(nfc(os.path.relpath(wurzel, self.lokal).replace("\\", "/")))
             if str(rel_dir) != ".":
                 ordner.add(str(rel_dir))
+            zugang = Path(wurzel).resolve() == cs.KONFIG.resolve()
             for f in files:
+                if zugang and f in ZUGANGSDATEN:
+                    continue
                 if f in AUSLASSEN or f.endswith((".teil", ".tmp")) or f.startswith("~$"):
                     continue
                 rel = str(rel_dir / nfc(f)) if str(rel_dir) != "." else nfc(f)
@@ -74,7 +78,8 @@ class Spiegel:
     def wurzel_id(self) -> str | None:
         q = (f"name = '{self.name.replace(chr(39), chr(92) + chr(39))}' and mimeType = '{ORDNER_MIME}' "
              "and 'root' in parents and trashed = false")
-        treffer = self.d.files().list(q=q, fields="files(id)", spaces="drive").execute()["files"]
+        treffer = self.d.files().list(q=q, fields="files(id)", spaces="drive").execute(
+            num_retries=cs.VERSUCHE)["files"]
         if treffer:
             return treffer[0]["id"]
         if self.pruefen:
@@ -100,7 +105,7 @@ class Spiegel:
                         q=f"({eltern}) and trashed = false", spaces="drive", pageSize=1000,
                         fields="nextPageToken, files(id,name,mimeType,parents,size,"
                                "md5Checksum,modifiedTime)",
-                        pageToken=token).execute()
+                        pageToken=token).execute(num_retries=cs.VERSUCHE)
                     for f in antwort["files"]:
                         for pid in f.get("parents", []):
                             if pid in gruppe:
@@ -123,6 +128,10 @@ class Spiegel:
                         continue
                     ordner[rel] = f["id"]
                     stapel.append((f["id"], rel))
+                elif f["mimeType"].startswith("application/vnd.google-apps."):
+                    # Google-Dokumente gehören dem Nutzer und werden nie durch eine lokale
+                    # Datei gleichen Namens ersetzt. "\0" kommt in keinem lokalen Pfad vor.
+                    dateien[f"{rel}\0{f['id']}"] = f
                 elif rel in dateien:  # doppelte Datei gleichen Namens -> Duplikat entfernen
                     dateien["\0dup:" + f["id"]] = f
                 else:
@@ -153,7 +162,8 @@ class Spiegel:
                                 chunksize=8 * 1024 * 1024)
         if ersetzen:
             self.d.files().update(fileId=ersetzen["id"], media_body=media,
-                                  body={"modifiedTime": rfc3339(st.st_mtime)}).execute()
+                                  body={"modifiedTime": rfc3339(st.st_mtime)}).execute(
+                                      num_retries=cs.VERSUCHE)
         else:
             eltern = rel.rpartition("/")[0]
             self.d.files().create(media_body=media, fields="id", body={
@@ -164,7 +174,8 @@ class Spiegel:
         print(f"   - leerer Ordner nach Umbenennung entfernt: {rel}")
         if not self.pruefen:
             try:
-                self.d.files().update(fileId=fid, body={"trashed": True}).execute()
+                self.d.files().update(fileId=fid, body={"trashed": True}).execute(
+                    num_retries=cs.VERSUCHE)
             except HttpError as e:
                 if e.status_code != 404:
                     raise
@@ -219,7 +230,8 @@ class Spiegel:
             neu_eltern = self.ordner_id(rel.rpartition("/")[0], ordner)
             alt_eltern = ",".join(f.get("parents", []))
             self.d.files().update(fileId=f["id"], addParents=neu_eltern, removeParents=alt_eltern,
-                                  body={"name": PurePosixPath(rel).name}).execute()
+                                  body={"name": PurePosixPath(rel).name}).execute(
+                                      num_retries=cs.VERSUCHE)
 
         # 3. Neue Dateien hochladen
         for rel in sorted(nur_lokal):
@@ -232,9 +244,10 @@ class Spiegel:
         hat_duplikate = any(k.startswith(chr(0)) for k in remote)
         for alt in sorted(geleert, key=lambda r: -r.count("/")):
             while alt and alt not in lokal_ordner and not hat_duplikate:
-                if any(b.startswith(alt + "/") for b in belegt) or ordner.get(alt, "(").startswith("("):
+                # Auch Unterordner zählen: Leere Ordner des Nutzers sollen nicht mit verschwinden.
+                if any(b.startswith(alt + "/") for b in (*belegt, *ordner)) or ordner.get(alt, "(").startswith("("):
                     break
-                self.papierkorb(alt + "/", ordner[alt])
+                self.papierkorb(alt + "/", ordner.pop(alt))
                 belegt.discard(alt)
                 alt = alt.rpartition("/")[0]
 
