@@ -1,6 +1,6 @@
 # Änderungen
 
-## Unveröffentlicht
+## 1.5.1
 
 - Eigene Dateien werden nicht mehr überschrieben: Liegt am Ziel schon eine Datei, die nicht von Classroom-Sync stammt, bekommt die aus Classroom den Zusatz „ (2)“. Bisher konnte sie beim Laden oder Umbenennen ersetzt werden.
 - Zwei Beiträge mit gleichem Titel und Datum überschreiben sich nicht mehr gegenseitig die Beschreibung.
