@@ -69,3 +69,10 @@ Skript oder Dashboard-Taste.
 
 Siehe Reiter „Konfiguration“: Zielordner, Konfigurationsordner, Drive-Ordner, Uhrzeit,
 nur Schultage (Ferien/Feiertage über openholidaysapi.org), Bundesland, Benachrichtigung.
+
+## Sicherheit
+
+`token.json` erlaubt den Zugriff auf das ganze Google Drive des angemeldeten Kontos. Den
+Konfigurationsordner sollten auf dem NAS deshalb nur du und Home Assistant lesen können. Ist die
+Datei in fremde Hände geraten: unter https://myaccount.google.com/permissions den Zugriff der App
+entfernen und neu anmelden.

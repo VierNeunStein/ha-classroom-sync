@@ -22,7 +22,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
@@ -70,6 +70,7 @@ EXPORT = {
 }
 
 MAX_TITEL = 60
+VERSUCHE = 3               # bei kurzen Störungen von Google so oft wiederholen
 
 
 # ---------------------------------------------------------------- Hilfen
@@ -93,6 +94,9 @@ def umlaute_reparieren(name: str) -> str:
 UNSICHTBAR = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
 
 
+GERAETENAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)\s*(\.|$)", re.I)
+
+
 def sauber(name: str, max_len: int = 120) -> str:
     """Macht aus einem Titel einen gültigen Windows-Datei-/Ordnernamen."""
     name = UNSICHTBAR.sub("", unicodedata.normalize("NFC", umlaute_reparieren(name or "")))
@@ -105,6 +109,8 @@ def sauber(name: str, max_len: int = 120) -> str:
             name = stamm[: max_len - len(endung) - 1].rstrip(". ") + "." + endung
         else:
             name = name[:max_len].rstrip(". ")
+    if GERAETENAME.match(name):  # "NUL", "con.pdf": unter Windows Geräte, keine Dateien
+        name = "_" + name
     return name or "Ohne Titel"
 
 
@@ -112,7 +118,7 @@ def alle_seiten(methode, schluessel: str, **kw) -> list:
     """Holt alle Seiten eines list()-Aufrufs der Google-API."""
     ergebnis, token = [], None
     while True:
-        antwort = methode(pageToken=token, **kw).execute()
+        antwort = methode(pageToken=token, **kw).execute(num_retries=VERSUCHE)
         ergebnis += antwort.get(schluessel, [])
         token = antwort.get("nextPageToken")
         if not token:
@@ -122,7 +128,7 @@ def alle_seiten(methode, schluessel: str, **kw) -> list:
 def lade_json(pfad: Path, standard):
     try:
         return json.loads(pfad.read_text(encoding="utf-8-sig"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, ValueError):
         return standard
 
 
@@ -132,13 +138,23 @@ def schreibe_json(pfad: Path, daten) -> None:
     os.replace(tmp, pfad)
 
 
+def schreibe_token(text: str) -> None:
+    """token.json erlaubt den Zugriff auf das ganze Drive: nur für den Besitzer lesbar anlegen
+    und in einem Zug austauschen, damit ein Abbruch keine halbe Datei hinterlässt."""
+    tmp = TOKEN.with_name(f"{TOKEN.name}.{os.getpid()}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+                   encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, TOKEN)
+
+
 # ---------------------------------------------------------------- Anmeldung
 
 def anmelden(neu: bool = False) -> Credentials:
     creds = None
     if TOKEN.exists() and not neu:
-        gespeichert = json.loads(TOKEN.read_text(encoding="utf-8"))
-        if set(SCOPES) <= set(gespeichert.get("scopes") or SCOPES):
+        gespeichert = lade_json(TOKEN, {})
+        if gespeichert and set(SCOPES) <= set(gespeichert.get("scopes") or SCOPES):
             creds = Credentials.from_authorized_user_info(gespeichert, SCOPES)
         # sonst fehlen Berechtigungen (z. B. Drive-Schreibrecht neu) -> neu anmelden
     if creds and creds.valid:
@@ -156,7 +172,7 @@ def anmelden(neu: bool = False) -> Credentials:
             sys.exit(f"credentials.json fehlt in {KONFIG}. Siehe README.md, Schritt 1.")
         flow = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS), SCOPES)
         creds = flow.run_local_server(port=0, prompt="consent")
-    TOKEN.write_text(creds.to_json(), encoding="utf-8")
+    schreibe_token(creds.to_json())
     return creds
 
 
@@ -180,6 +196,23 @@ BEKANNTE_LINKS = [
     (r"support\.google\.com/", "Google-Hilfe"),
     (r"(youtube\.com|youtu\.be)/", "YouTube-Video"),
 ]
+
+
+STEUERZEICHEN = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def sichere_url(url: str) -> str | None:
+    """Adresse, die gefahrlos in eine .url-Datei darf, sonst None. Ein Zeilenumbruch könnte
+    dort weitere Angaben einschleusen (z. B. IconFile auf einem fremden Server, an dem sich
+    Windows schon beim Anzeigen des Ordners anmeldet), file: oder \\\\server ebenso."""
+    url = STEUERZEICHEN.sub(lambda m: quote(m.group()), url.strip())
+    try:
+        art = urlparse(url).scheme.lower()
+    except ValueError:
+        return None
+    if not art and re.match(r"[\w-]+(\.[\w-]+)+([/?#]|$)", url):
+        return "https://" + url
+    return url if art in ("http", "https", "mailto") else None
 
 
 def linkname(url: str) -> str:
@@ -286,6 +319,18 @@ class Sync:
         if not self.pruefen:
             ordner.mkdir(parents=True, exist_ok=True)
 
+        try:
+            self.beitraege_laden(kurs)
+        finally:  # auch nach einem Abbruch festhalten, was schon geladen ist
+            if not self.pruefen:
+                schreibe_json(manifest_pfad, self.manifest)
+        if not self.pruefen:
+            self.geleerte_ordner_aufraeumen()
+        delta = {k: self.zaehler[k] - vorher[k] for k in ("neu", "aktualisiert", "umbenannt")}
+        if any(delta.values()):
+            self.pro_kurs[kurs["name"]] = delta
+
+    def beitraege_laden(self, kurs: dict) -> None:
         beitraege, vollstaendig = self.beitraege(kurs["id"])
         for b in beitraege:
             if b["art"] == "Ankündigung":
@@ -328,12 +373,6 @@ class Sync:
         else:
             print("   (Kurs nicht vollständig gelesen – heute wird nichts als verwaist markiert)")
 
-        if not self.pruefen:
-            schreibe_json(manifest_pfad, self.manifest)
-            self.geleerte_ordner_aufraeumen()
-        delta = {k: self.zaehler[k] - vorher[k] for k in ("neu", "aktualisiert", "umbenannt")}
-        if any(delta.values()):
-            self.pro_kurs[kurs["name"]] = delta
 
     # -- Manifest-Eintrag finden (auch alte Einträge nur mit Drive-ID übernehmen)
     def eintrag_holen(self, schluessel: str, alt_id: str | None = None) -> dict | None:
@@ -346,6 +385,30 @@ class Sync:
 
     def belegte_pfade(self, ausser: str) -> set[str]:
         return {v["pfad"] for k, v in self.manifest.items() if k != ausser}
+
+    def freier_platz(self, rel: Path, schluessel: str, passt=lambda pfad: False) -> Path:
+        """Hängt " (2)", " (3)" … an, bis der Name frei ist. Belegt ist er durch andere Einträge
+        im Manifest und durch eigene Dateien des Nutzers – die werden nie überschrieben.
+        passt(pfad): True, wenn eine schon vorhandene Datei übernommen werden darf."""
+        def gleich(p: str) -> str:  # Windows und NAS unterscheiden Groß/klein meist nicht
+            return unicodedata.normalize("NFC", p).casefold()
+
+        belegt = self.belegte_pfade(schluessel)
+        belegt_gleich = {gleich(p) for p in belegt}
+        eigener = (self.manifest.get(schluessel) or {}).get("pfad")
+        kandidat, nr = rel, 2
+        while True:
+            name, pfad = kandidat.as_posix(), self.ordner / kandidat
+            if name not in belegt:
+                if name == eigener:
+                    return kandidat
+                if gleich(name) not in belegt_gleich and (
+                        not pfad.exists() or passt(pfad)
+                        or (eigener and (self.ordner / eigener).exists()
+                            and os.path.samefile(self.ordner / eigener, pfad))):
+                    return kandidat
+            kandidat = rel.with_name(f"{rel.stem} ({nr}){rel.suffix}")
+            nr += 1
 
     def umbenennen(self, alt_rel: str, neu_rel: Path) -> None:
         """Verschiebt eine bekannte Datei an ihren neuen Platz (Thema/Beitrag/Datei umbenannt)."""
@@ -365,7 +428,7 @@ class Sync:
         self.gesehen.add(schluessel)
         meta = self.drive.files().get(
             fileId=df["id"], supportsAllDrives=True,
-            fields="id,name,mimeType,modifiedTime,size").execute()
+            fields="id,name,mimeType,modifiedTime,size").execute(num_retries=VERSUCHE)
         mime = meta["mimeType"]
         name = meta.get("name") or df.get("title") or meta["id"]
         if mime in EXPORT:
@@ -382,18 +445,17 @@ class Sync:
             export_mime = None
 
         eintrag = self.eintrag_holen(schluessel, meta["id"])
-        ziel_rel = rel / sauber(name)
-        # Gleicher Dateiname, aber andere Drive-Datei im selben Ordner -> " (2)" anhängen
-        belegt = self.belegte_pfade(schluessel)
-        nr = 2
-        while ziel_rel.as_posix() in belegt:
-            p = Path(sauber(name))
-            ziel_rel = rel / f"{p.stem} ({nr}){p.suffix}"
-            nr += 1
-        ziel = kursordner / ziel_rel
         groesse = int(meta["size"]) if meta.get("size") else None
+        vorhanden = bool(eintrag) and (kursordner / eintrag["pfad"]).exists()
 
-        if eintrag and (kursordner / eintrag["pfad"]).exists():
+        def passt(pfad: Path) -> bool:  # z. B. von Hand geladen: übernehmen statt neu laden
+            return not vorhanden and pfad.is_file() and (
+                groesse is None or pfad.stat().st_size == groesse)
+
+        ziel_rel = self.freier_platz(rel / sauber(name), schluessel, passt)
+        ziel = kursordner / ziel_rel
+
+        if vorhanden:
             if eintrag["pfad"] != ziel_rel.as_posix():
                 self.umbenennen(eintrag["pfad"], ziel_rel)
                 if not self.pruefen:
@@ -402,12 +464,13 @@ class Sync:
                 self.zaehler["vorhanden"] += 1
                 return
             aktion = "aktualisiert"
-        elif ziel.exists() and (groesse is None or ziel.stat().st_size == groesse):
+        elif passt(ziel):
             self.zaehler["vorhanden"] += 1
             self.merken(schluessel, meta, ziel_rel)
             return
         else:
-            gefunden = self.suche_vorhandene(kursordner, sauber(name), groesse, belegt)
+            gefunden = self.suche_vorhandene(kursordner, sauber(name), groesse,
+                                             self.belegte_pfade(schluessel))
             if gefunden:
                 print(f"   > verschiebe {gefunden.relative_to(kursordner)}  ->  {ziel_rel}")
                 self.zaehler["verschoben"] += 1
@@ -426,19 +489,23 @@ class Sync:
         if self.pruefen:
             return
         ziel.parent.mkdir(parents=True, exist_ok=True)
-        if aktion == "aktualisiert" and ziel.exists():
-            self.alte_fassung_behalten(ziel)
         if export_mime:
             anfrage = self.drive.files().export_media(fileId=meta["id"], mimeType=export_mime)
         else:
             anfrage = self.drive.files().get_media(fileId=meta["id"], supportsAllDrives=True)
         tmp = ziel.with_name(ziel.name + ".teil")
-        with io.FileIO(tmp, "wb") as f:
-            lader = MediaIoBaseDownload(f, anfrage, chunksize=8 * 1024 * 1024)
-            fertig = False
-            while not fertig:
-                _, fertig = lader.next_chunk()
-        os.replace(tmp, ziel)
+        try:
+            with io.FileIO(tmp, "wb") as f:
+                lader = MediaIoBaseDownload(f, anfrage, chunksize=8 * 1024 * 1024)
+                fertig = False
+                while not fertig:
+                    _, fertig = lader.next_chunk(num_retries=VERSUCHE)
+            # Erst jetzt, sonst fehlt die Datei an ihrem Platz, wenn das Laden scheitert
+            if ziel.exists():
+                self.alte_fassung_behalten(ziel)
+            os.replace(tmp, ziel)
+        finally:
+            tmp.unlink(missing_ok=True)
         self.merken(schluessel, meta, ziel_rel)
 
     def alte_fassung_behalten(self, pfad: Path) -> None:
@@ -491,10 +558,18 @@ class Sync:
             return
         if not url:
             return
+        schluessel = f"link:{beitrag_id}:{url}"
+        adresse = sichere_url(url)
+        if adresse is None:
+            self.gesehen.add(schluessel)
+            self.zaehler["fehler"] += 1
+            grund = "Link nicht gespeichert (keine Internetadresse)"
+            print(f"   ! {rel}: {grund}")
+            self.fehler_liste.append(f"{self.kursname}: {rel.as_posix()} – {grund}")
+            return
         gut = guter_titel(titel)
         if not gut:
-            titel = linkname(url)
-        schluessel = f"link:{beitrag_id}:{url}"
+            titel = linkname(adresse)
         name = sauber(titel, MAX_TITEL)
         # Classroom liefert Link-Titel nicht zuverlässig gleich (mal leer, mal neu ermittelt).
         # Ein vorhandener Link behält daher seinen Namen. Nur ein Ersatzname ("Link zu …",
@@ -505,13 +580,7 @@ class Sync:
             alt_gut = eintrag.get("titel_gut", not ERSATZNAME.match(alter_name))
             if alt_gut or not gut:
                 name, gut = alter_name, alt_gut
-        # Mehrere Links gleichen Namens im selben Beitrag -> " (2)", " (3)" …
-        belegt = self.belegte_pfade(schluessel)
-        ziel, nr = rel / f"{name}.url", 2
-        while ziel.as_posix() in belegt:
-            ziel = rel / f"{name} ({nr}).url"
-            nr += 1
-        self.textdatei(schluessel, ziel, f"[InternetShortcut]\nURL={url}\n")
+        self.textdatei(schluessel, rel / f"{name}.url", f"[InternetShortcut]\nURL={adresse}\n")
         if schluessel in self.manifest:
             self.manifest[schluessel]["titel_gut"] = gut
 
@@ -520,6 +589,11 @@ class Sync:
         self.gesehen.add(schluessel)
         eintrag = self.manifest.get(schluessel)
         alt = self.ordner / eintrag["pfad"] if eintrag else None
+
+        def passt(pfad: Path) -> bool:
+            return pfad.is_file() and pfad.read_text(encoding="utf-8", errors="replace") == inhalt
+
+        rel = self.freier_platz(rel, schluessel, passt)
         if eintrag and eintrag["pfad"] != rel.as_posix() and alt.exists():
             self.umbenennen(eintrag["pfad"], rel)
         pfad = self.ordner / rel
@@ -528,8 +602,8 @@ class Sync:
             self.notieren("neu", rel)
         if self.pruefen:
             return
-        if not (pfad.exists() and pfad.read_text(encoding="utf-8", errors="replace") == inhalt):
-            if pfad.exists() and eintrag:  # eigene Datei mit geändertem Inhalt -> alte behalten
+        if not passt(pfad):
+            if pfad.exists():  # geänderter Inhalt -> alte Fassung behalten
                 self.alte_fassung_behalten(pfad)
             pfad.parent.mkdir(parents=True, exist_ok=True)
             pfad.write_text(inhalt, encoding="utf-8")
@@ -573,7 +647,8 @@ def stand(classroom, kurse: list[dict]) -> dict:
                         classroom.courses().courseWork().list,
                         classroom.courses().announcements().list):
             try:
-                antwort = methode(courseId=k["id"], pageSize=1, orderBy="updateTime desc").execute()
+                antwort = methode(courseId=k["id"], pageSize=1, orderBy="updateTime desc").execute(
+                    num_retries=VERSUCHE)
             except HttpError:
                 continue
             for liste in antwort.values():
